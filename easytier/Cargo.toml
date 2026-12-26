@@ -419,6 +419,7 @@ magic-dns = [
     "easytier-proto/magic-dns",
 ]
 faketcp = [
+    "tcp-hole-punch",
     "dep:flume",
     "dep:pnet_datalink",
     "dep:smoltcp",

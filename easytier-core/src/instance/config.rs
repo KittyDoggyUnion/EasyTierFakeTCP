@@ -145,6 +145,8 @@ impl CoreInstanceHostConfig {
         }
         if !self.tcp_hole_punching_enabled {
             flags.disable_tcp_hole_punching = true;
+            // Both modes require the host's TCP hole-punch implementation.
+            flags.disable_faketcp_hole_punching = true;
         }
         if CompressionAlgoPb::try_from(flags.data_compress_algo)
             .ok()
@@ -451,6 +453,24 @@ mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
     use super::*;
+
+    #[test]
+    fn host_without_tcp_punch_disables_both_transports() {
+        let mut flags = TomlConfig::default().get_flags();
+        flags.disable_tcp_hole_punching = true;
+        flags.disable_faketcp_hole_punching = false;
+        let mut host = CoreInstanceHostConfig::default();
+        assert!(
+            !host
+                .runtime_flags(flags.clone())
+                .disable_faketcp_hole_punching
+        );
+        host.ignore_unsupported_config = true;
+        host.tcp_hole_punching_enabled = false;
+        let adjusted = host.runtime_flags(flags);
+        assert!(adjusted.disable_tcp_hole_punching);
+        assert!(adjusted.disable_faketcp_hole_punching);
+    }
 
     #[test]
     fn udp_fec_rejects_mtu_overhead_underflow() {

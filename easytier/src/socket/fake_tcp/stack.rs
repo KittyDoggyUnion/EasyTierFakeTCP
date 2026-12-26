@@ -41,14 +41,13 @@
 use super::packet::*;
 use bytes::{Bytes, BytesMut};
 use crossbeam::atomic::AtomicCell;
+use smoltcp::wire::TcpPacket;
 use std::collections::HashMap;
 use std::fmt;
-#[cfg(test)]
-use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tokio::sync::broadcast;
 use tokio::time;
@@ -56,10 +55,17 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, trace, warn};
 
 const TIMEOUT: time::Duration = time::Duration::from_secs(1);
+const HANDSHAKE_TTL: time::Duration = time::Duration::from_secs(60);
+const HANDSHAKE_PRUNE_INTERVAL: time::Duration = time::Duration::from_secs(10);
 const MPMC_BUFFER_LEN: usize = 512;
 const TCP_OPTION_END: u8 = 0;
 const TCP_OPTION_NOP: u8 = 1;
 const TCP_OPTION_SACK: u8 = 5;
+
+/// TCP sequence order modulo 2^32 (RFC 1982): whether `a` comes before `b`.
+fn seq_lt(a: u32, b: u32) -> bool {
+    (b.wrapping_sub(a) as i32) > 0
+}
 
 struct TcpOptionIter<'a> {
     remaining: &'a [u8],
@@ -124,7 +130,75 @@ impl AddrTuple {
 #[derive(Default)]
 struct StackState {
     tuples: HashMap<AddrTuple, flume::Sender<Bytes>>,
+    handshakes: HashMap<AddrTuple, Handshake>,
+    // A punch listener accepts only one peer. Never queue arbitrary traffic.
+    expected: Option<(AddrTuple, Option<Bytes>)>,
     closed: bool,
+}
+
+/// A kernel handshake seen before its fake socket is accepted.
+#[derive(Clone, Copy)]
+struct Handshake {
+    /// Our next sequence, from the peer's final handshake ACK.
+    seq: Option<u32>,
+    /// The peer's SYN sequence + 1.
+    ack: u32,
+    seen_at: time::Instant,
+}
+
+impl Handshake {
+    fn is_fresh(&self, now: time::Instant) -> bool {
+        now.saturating_duration_since(self.seen_at) < HANDSHAKE_TTL
+    }
+}
+
+impl StackState {
+    fn record_before_accept(&mut self, tuple: AddrTuple, tcp: &TcpPacket<&[u8]>, buf: &Bytes) {
+        if let Some((peer, first)) = &mut self.expected
+            && *peer == tuple
+        {
+            if tcp.rst() || (tcp.syn() && !tcp.ack()) {
+                *first = None;
+            } else if first.is_none()
+                && tcp.ack()
+                && !tcp.syn()
+                && tcp.payload().iter().any(|&b| b != 0)
+            {
+                *first = Some(buf.clone());
+            }
+        }
+        if tcp.payload().is_empty() {
+            self.record_handshake(tuple, tcp, time::Instant::now());
+        }
+    }
+
+    fn record_handshake(&mut self, tuple: AddrTuple, tcp: &TcpPacket<&[u8]>, now: time::Instant) {
+        let seq = tcp.seq_number().0 as u32;
+        if tcp.rst() {
+            self.handshakes.remove(&tuple);
+        } else if tcp.syn() && !tcp.ack() {
+            let ack = seq.wrapping_add(1);
+            // A retransmitted SYN keeps the final ACK it may already have.
+            let old = self.handshakes.get(&tuple);
+            let seq = old
+                .filter(|h| h.ack == ack && h.is_fresh(now))
+                .and_then(|h| h.seq);
+            let handshake = Handshake {
+                seq,
+                ack,
+                seen_at: now,
+            };
+            self.handshakes.insert(tuple, handshake);
+        } else if tcp.ack()
+            && !tcp.syn()
+            && let Some(h) = self.handshakes.get_mut(&tuple)
+            && h.seq.is_none()
+            && seq == h.ack
+        {
+            // Only the first ACK right after the peer SYN completes the handshake.
+            h.seq = Some(tcp.ack_number().0 as u32);
+        }
+    }
 }
 
 struct Shared {
@@ -143,6 +217,7 @@ impl Shared {
         state.closed = true;
         let len = state.tuples.len();
         state.tuples.clear();
+        state.handshakes.clear();
         len
     }
 }
@@ -169,8 +244,9 @@ pub struct Socket {
     local_mac: MacAddr,
     remote_mac: AtomicCell<Option<MacAddr>>,
     seq: AtomicU32,
-    ack: AtomicU32,
-    last_ack: AtomicU32,
+    missing_handshake: AtomicBool,
+    /// The peer kernel's ISN + 1, `None` until learned.
+    ack: AtomicCell<Option<u32>>,
     state: AtomicCell<State>,
 }
 
@@ -190,6 +266,7 @@ impl Socket {
         remote_addr: SocketAddr,
         local_mac: MacAddr,
         remote_mac: Option<MacAddr>,
+        seq: Option<u32>,
         ack: Option<u32>,
         state: State,
     ) -> (Socket, flume::Sender<Bytes>) {
@@ -204,9 +281,9 @@ impl Socket {
                 remote_addr,
                 local_mac,
                 remote_mac: AtomicCell::new(remote_mac),
-                seq: AtomicU32::new(0),
-                ack: AtomicU32::new(ack.unwrap_or(0)),
-                last_ack: AtomicU32::new(ack.unwrap_or(0)),
+                seq: AtomicU32::new(seq.unwrap_or_default()),
+                missing_handshake: AtomicBool::new(seq.is_none() && state == State::Established),
+                ack: AtomicCell::new(ack),
                 state: AtomicCell::new(state),
             },
             incoming_tx,
@@ -214,16 +291,13 @@ impl Socket {
     }
 
     fn build_tcp_packet(&self, flags: u8, payload: Option<&[u8]>) -> Bytes {
-        let ack = self.ack.load(Ordering::Relaxed);
-        self.last_ack.store(ack, Ordering::Relaxed);
-
         build_tcp_packet(
             self.local_mac,
             self.remote_mac.load().unwrap_or_default(),
             self.local_addr,
             self.remote_addr,
             self.seq.load(Ordering::Relaxed),
-            ack,
+            self.ack.load().unwrap_or(0),
             flags,
             payload,
         )
@@ -239,6 +313,7 @@ impl Socket {
     pub fn try_send(&self, payload: &[u8]) -> Option<()> {
         match self.state.load() {
             State::Established => {
+                self.missing_handshake.store(false, Ordering::Relaxed);
                 let buf = self.build_tcp_packet(TCP_FLAG_ACK, Some(payload));
                 self.seq.fetch_add(payload.len() as u32, Ordering::Relaxed);
                 self.tun.try_send(&buf).ok().and(Some(()))
@@ -268,6 +343,9 @@ impl Socket {
             self.local_addr,
             self.remote_addr
         );
+        // Set once a simultaneous open delivers the peer's bare SYN: the
+        // sequence number its final ACK must carry.
+        let mut peer_syn_next = None;
         loop {
             match self.state.load() {
                 State::Established => {
@@ -299,16 +377,17 @@ impl Socket {
                         return None;
                     }
 
-                    if tcp_packet.ack() && tcp_packet.payload().is_empty() {
+                    if tcp_packet.ack() && tcp_packet.payload().is_empty() && !tcp_packet.syn() {
+                        self.missing_handshake.store(false, Ordering::Relaxed);
                         self.seq
                             .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
+                        // Without a captured handshake, learn the ACK once from the peer
+                        // kernel's ACK at ISN + 1. Keepalives and SYN-ACKs sit at ISN.
+                        let peer_seq = tcp_packet.seq_number().0 as u32;
+                        let _ = self.ack.compare_exchange(None, Some(peer_seq));
                     }
 
                     let payload = tcp_packet.payload();
-
-                    let new_ack =
-                        (tcp_packet.seq_number().0 as u32).wrapping_add(payload.len() as u32);
-                    self.ack.store(new_ack, Ordering::Relaxed);
 
                     for (kind, option_payload) in TcpOptionIter::new(tcp_packet.options()) {
                         if kind == TCP_OPTION_SACK {
@@ -322,7 +401,7 @@ impl Socket {
                                 let len = right.wrapping_sub(left);
 
                                 let sack_end = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
-                                if len == 0 || sack_end <= left {
+                                if !seq_lt(left, right) || !seq_lt(right, sack_end) {
                                     continue;
                                 }
 
@@ -335,7 +414,7 @@ impl Socket {
                                     self.local_addr,
                                     self.remote_addr,
                                     left,
-                                    self.ack.load(Ordering::Relaxed),
+                                    self.ack.load().unwrap_or(0),
                                     TCP_FLAG_ACK,
                                     Some(&data),
                                 );
@@ -348,43 +427,79 @@ impl Socket {
                         }
                     }
 
-                    if payload.is_empty() {
+                    // Empty or zero-filled (SACK filler) payloads carry no EasyTier data.
+                    if payload.iter().all(|&b| b == 0) {
                         continue;
                     }
 
+                    // Capture on a new NIC may start after the kernel handshake.
+                    // Recover once from the first data frame, never ACK its length.
+                    if tcp_packet.ack()
+                        && !tcp_packet.syn()
+                        && self.missing_handshake.swap(false, Ordering::Relaxed)
+                    {
+                        let peer_seq = tcp_packet.seq_number().0 as u32;
+                        let _ = self.ack.compare_exchange(None, Some(peer_seq));
+                        let _ = self.seq.compare_exchange(
+                            0,
+                            tcp_packet.ack_number().0 as u32,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
                     buf.extend_from_slice(payload);
 
                     return Some(payload.len());
                 }
                 State::SynSent => {
-                    let Ok(Ok(buf)) = time::timeout(TIMEOUT, self.incoming.recv_async()).await
+                    let Ok(Ok(raw_buf)) = time::timeout(TIMEOUT, self.incoming.recv_async()).await
                     else {
                         info!("Waiting for client SYN + ACK timed out");
                         return None;
                     };
-                    let Some((src_mac, _dst_mac, _v4_packet, tcp_packet)) = parse_ip_packet(&buf)
+                    let Some((src_mac, _dst_mac, _v4_packet, tcp_packet)) =
+                        parse_ip_packet(&raw_buf)
                     else {
                         trace!("Dropping malformed fake tcp packet during handshake");
                         continue;
                     };
 
+                    // The kernel connection is already established, so the
+                    // kernel rejected any reset captured before the handshake.
                     if tcp_packet.rst() {
-                        tracing::trace!("Connection {} reset by peer", self);
-                        return None;
+                        trace!("Ignoring stale RST before handshake on {}", self);
+                        continue;
                     }
 
-                    if tcp_packet.syn() && tcp_packet.ack() {
-                        // found our SYN + ACK
-                        self.seq
-                            .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
-                        self.ack.store(
-                            (tcp_packet.seq_number().0 as u32).wrapping_add(1),
-                            Ordering::Relaxed,
-                        );
-                        self.remote_mac.store(Some(src_mac));
-                        self.state.store(State::Established);
+                    let seq = tcp_packet.seq_number().0 as u32;
+                    let ack = match (tcp_packet.syn(), tcp_packet.ack()) {
+                        // The peer answered our SYN, either as a listener or
+                        // after its own SYN crossed ours.
+                        (true, true) => seq.wrapping_add(1),
+                        // Simultaneous open: the peer's SYN crossed ours, so
+                        // the kernel answers it with SYN + ACK and waits for
+                        // the peer's ACK.
+                        (true, false) => {
+                            peer_syn_next = Some(seq.wrapping_add(1));
+                            continue;
+                        }
+                        // The peer's first data segment carries the same
+                        // numbers when capture missed its bare ACK.
+                        (false, true) if peer_syn_next == Some(seq) => seq,
+                        _ => continue,
+                    };
+                    self.seq
+                        .store(tcp_packet.ack_number().0 as u32, Ordering::Relaxed);
+                    self.ack.store(Some(ack));
+                    self.remote_mac.store(Some(src_mac));
+                    self.state.store(State::Established);
+
+                    let payload = tcp_packet.payload();
+                    if payload.iter().all(|&b| b == 0) {
                         return Some(0);
                     }
+                    buf.extend_from_slice(payload);
+                    return Some(payload.len());
                 }
 
                 _ => unreachable!(),
@@ -485,6 +600,10 @@ impl Stack {
         self.shared.is_closed() || self.reader_task.is_finished()
     }
 
+    pub(super) fn expect_peer(&self, local: SocketAddr, remote: SocketAddr) {
+        self.shared.state.write().unwrap().expected = Some((AddrTuple::new(local, remote), None));
+    }
+
     pub fn try_alloc_established_socket(
         &self,
         local_addr: SocketAddr,
@@ -501,6 +620,12 @@ impl Stack {
             );
             return None;
         }
+        if stack_state.tuples.contains_key(&tuple) {
+            warn!(?tuple, "FakeTCP tuple already in use");
+            return None;
+        }
+        let pending = stack_state.handshakes.remove(&tuple);
+        let handshake = pending.filter(|h| h.is_fresh(time::Instant::now()));
         let (sock, incoming) = Socket::new(
             self.shared.clone(),
             // self.shared.tun.choose(&mut rng).unwrap().clone(),
@@ -509,10 +634,18 @@ impl Stack {
             remote_addr,
             self.local_mac,
             None,
-            Some(0), // Initial ACK
+            handshake.and_then(|h| h.seq),
+            handshake.map(|h| h.ack),
             state,
         );
-        assert!(stack_state.tuples.insert(tuple, incoming).is_none());
+        if let Some((peer, first)) = &mut stack_state.expected
+            && *peer == tuple
+            && let Some(frame) = first.take()
+        {
+            // Queue is new and empty. Publish it only after restoring the first frame.
+            let _ = incoming.try_send(frame);
+        }
+        stack_state.tuples.insert(tuple, incoming);
         Some(sock)
     }
 
@@ -522,6 +655,7 @@ impl Stack {
         mut tuples_purge: broadcast::Receiver<AddrTuple>,
     ) {
         let mut tuples: HashMap<AddrTuple, flume::Sender<Bytes>> = HashMap::new();
+        let mut prune_handshakes = time::interval(HANDSHAKE_PRUNE_INTERVAL);
 
         loop {
             let mut buf = BytesMut::new();
@@ -571,8 +705,15 @@ impl Stack {
                             } else {
                                 trace!("Cache miss, checking the shared tuples table for connection");
                                 let sender = {
-                                    let state = shared.state.read().unwrap();
-                                    state.tuples.get(&tuple).cloned()
+                                    // Look up and record under one lock so accept cannot
+                                    // register the queue between those two operations.
+                                    let mut state = shared.state.write().unwrap();
+                                    if let Some(sender) = state.tuples.get(&tuple) {
+                                        Some(sender.clone())
+                                    } else {
+                                        state.record_before_accept(tuple.clone(), &tcp_packet, &buf);
+                                        None
+                                    }
                                 };
 
                                 if let Some(c) = sender {
@@ -626,6 +767,10 @@ impl Stack {
                             break;
                         }
                     }
+                },
+                _ = prune_handshakes.tick() => {
+                    let now = time::Instant::now();
+                    shared.state.write().unwrap().handshakes.retain(|_, h| h.is_fresh(now));
                 }
             }
         }
@@ -635,7 +780,12 @@ impl Stack {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io;
+    use smoltcp::wire::{ETHERNET_HEADER_LEN, IPV4_HEADER_LEN, TCP_HEADER_LEN};
+    use std::{
+        io,
+        net::{IpAddr, Ipv4Addr},
+        sync::Mutex,
+    };
     use tokio::{
         sync::Notify,
         time::{Duration, timeout},
@@ -678,25 +828,30 @@ mod tests {
         assert_eq!(TcpOptionIter::new(&[TCP_OPTION_SACK, 10, 0, 0]).count(), 0);
     }
 
+    const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000);
+    const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 20_000);
+
     #[derive(Default)]
-    struct FailingTun {
+    struct MockTun {
         fail: Notify,
+        sent: Mutex<Vec<Bytes>>,
     }
 
-    impl FailingTun {
+    impl MockTun {
         fn fail(&self) {
             self.fail.notify_one();
         }
     }
 
     #[async_trait::async_trait]
-    impl Tun for FailingTun {
+    impl Tun for MockTun {
         async fn recv(&self, _packet: &mut BytesMut) -> Result<usize, io::Error> {
             self.fail.notified().await;
             Err(io::Error::new(io::ErrorKind::BrokenPipe, "test tun closed"))
         }
 
-        fn try_send(&self, _packet: &Bytes) -> Result<(), io::Error> {
+        fn try_send(&self, packet: &Bytes) -> Result<(), io::Error> {
+            self.sent.lock().unwrap().push(packet.clone());
             Ok(())
         }
 
@@ -705,16 +860,247 @@ mod tests {
         }
     }
 
+    /// `(flags, seq, ack, payload)` of each packet the stack sent.
+    fn sent(tun: &MockTun) -> Vec<(u8, u32, u32, Vec<u8>)> {
+        let sent = tun.sent.lock().unwrap();
+        sent.iter()
+            .map(|packet| {
+                let tcp = parse_ip_packet(packet).unwrap().3;
+                let (seq, ack) = (tcp.seq_number().0 as u32, tcp.ack_number().0 as u32);
+                (tcp_flags(&tcp), seq, ack, tcp.payload().to_vec())
+            })
+            .collect()
+    }
+
+    fn inbound(flags: u8, seq: u32, ack: u32, payload: &[u8]) -> Bytes {
+        let mac = MacAddr::default();
+        build_tcp_packet(mac, mac, REMOTE, LOCAL, seq, ack, flags, Some(payload))
+    }
+
+    /// Accepts a socket after the kernel handshake `(flags, seq, ack, age in seconds)`.
+    fn accept(handshake: &[(u8, u32, u32, u64)]) -> (Stack, Socket, Arc<MockTun>) {
+        let tun = Arc::new(MockTun::default());
+        let stack = Stack::new(tun.clone(), None);
+        let now = time::Instant::now();
+        // Hold the lock for the whole handshake so the reader's prune cannot run between packets.
+        let mut state = stack.shared.state.write().unwrap();
+        for &(flags, seq, ack, age) in handshake {
+            let packet = inbound(flags, seq, ack, &[]);
+            let tcp = parse_ip_packet(&packet).unwrap().3;
+            let seen_at = now - Duration::from_secs(age);
+            state.record_handshake(AddrTuple::new(LOCAL, REMOTE), &tcp, seen_at);
+        }
+        drop(state);
+        let socket = stack.try_alloc_established_socket(LOCAL, REMOTE, State::Established);
+        (stack, socket.unwrap(), tun)
+    }
+
+    async fn recv_after(stack: &Stack, socket: &Socket, packets: Vec<Bytes>) -> BytesMut {
+        let incoming =
+            stack.shared.state.read().unwrap().tuples[&AddrTuple::new(LOCAL, REMOTE)].clone();
+        for packet in packets {
+            incoming.send(packet).unwrap();
+        }
+        let mut buf = BytesMut::new();
+        socket.recv(&mut buf).await.unwrap();
+        buf
+    }
+
+    #[tokio::test]
+    async fn accepted_socket_continues_kernel_handshake() {
+        let [syn, ack, rst] = [TCP_FLAG_SYN, TCP_FLAG_ACK, TCP_FLAG_RST];
+        let ttl = HANDSHAKE_TTL.as_secs();
+        // Kernel handshake as (flags, seq, ack, age in seconds), then the
+        // (seq, ack) of the first data packet sent.
+        let cases: [(&[_], _); 7] = [
+            (&[(syn, 10, 0, 0), (ack, 11, 90, 0)], (90, 11)),
+            (&[(ack, 11, 90, 0)], (0, 0)), // ACK without a SYN
+            // Only the first ACK right after the SYN completes the handshake.
+            (
+                &[
+                    (syn, 10, 0, 0),
+                    (ack, 12, 80, 0),
+                    (ack, 11, 90, 0),
+                    (ack, 11, 70, 0),
+                ],
+                (90, 11),
+            ),
+            // A retransmitted SYN keeps the final ACK and refreshes the TTL.
+            (
+                &[(syn, 10, 0, ttl), (ack, 11, 90, ttl), (syn, 10, 0, 1)],
+                (90, 11),
+            ),
+            // A SYN replaces an expired handshake.
+            (
+                &[(syn, 10, 0, ttl), (ack, 11, 90, ttl), (syn, 10, 0, 0)],
+                (0, 11),
+            ),
+            (&[(syn, 10, 0, ttl), (ack, 11, 90, 0)], (0, 0)), // expired SYN
+            (&[(syn, 10, 0, 0), (rst, 11, 0, 0)], (0, 0)),    // reset
+        ];
+        for (handshake, expected) in cases {
+            let (_stack, socket, tun) = accept(handshake);
+            socket.try_send(b"x").unwrap();
+            let (_, seq, ack, _) = sent(&tun).remove(0);
+            assert_eq!((seq, ack), expected, "{handshake:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn recv_learns_kernel_ack_once_and_skips_zero_filler() {
+        // No captured handshake. ISN u32::MAX makes the learned ACK wrap to 0.
+        for isn in [10, u32::MAX] {
+            let (stack, socket, tun) = accept(&[]);
+            let next = isn.wrapping_add(1);
+            let packets = vec![
+                inbound(TCP_FLAG_SYN | TCP_FLAG_ACK, isn, 90, &[]), // retransmitted SYN-ACK
+                inbound(TCP_FLAG_ACK, next, 90, &[]),               // peer kernel ACK
+                inbound(TCP_FLAG_ACK, isn, 90, &[]),                // keepalive
+                inbound(TCP_FLAG_ACK, 40, 0, &[0; 4]),              // zero filler
+                inbound(TCP_FLAG_ACK, next, 0, b"data"),
+            ];
+            assert_eq!(recv_after(&stack, &socket, packets).await, &b"data"[..]);
+            socket.try_send(b"reply").unwrap();
+            let reply = (TCP_FLAG_ACK, 90, next, b"reply".to_vec());
+            assert_eq!(sent(&tun), [reply], "isn {isn}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missed_handshake_recovers_once_from_first_data() {
+        for handshake in [&[][..], &[(TCP_FLAG_SYN, 10, 0, 0)][..]] {
+            let (stack, socket, tun) = accept(handshake);
+            for (seq, ack) in [(11, 90), (15, 120)] {
+                let data = inbound(TCP_FLAG_ACK, seq, ack, b"data");
+                assert_eq!(recv_after(&stack, &socket, vec![data]).await, &b"data"[..]);
+            }
+            socket.try_send(b"x").unwrap();
+            assert_eq!(sent(&tun), [(TCP_FLAG_ACK, 90, 11, b"x".to_vec())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn early_data_is_scoped_to_punched_peer_and_consumed_once() {
+        let stack = Stack::new(Arc::new(MockTun::default()), None);
+        stack.expect_peer(LOCAL, REMOTE);
+        {
+            let mut state = stack.shared.state.write().unwrap();
+            for (peer, flags, payload) in [
+                (LOCAL, TCP_FLAG_ACK, b"foreign".as_slice()),
+                (REMOTE, TCP_FLAG_ACK, b"old"),
+                (REMOTE, TCP_FLAG_RST, b""),
+                (REMOTE, TCP_FLAG_ACK, &[0; 4]),
+                (REMOTE, TCP_FLAG_ACK, b"first"),
+                (REMOTE, TCP_FLAG_ACK, b"later"),
+            ] {
+                let packet = inbound(flags, 11, 90, payload);
+                let tcp = parse_ip_packet(&packet).unwrap().3;
+                state.record_before_accept(AddrTuple::new(LOCAL, peer), &tcp, &packet);
+            }
+        }
+        let socket = stack
+            .try_alloc_established_socket(LOCAL, REMOTE, State::Established)
+            .unwrap();
+        assert_eq!(socket.incoming.len(), 1);
+        assert_eq!(recv_after(&stack, &socket, vec![]).await, &b"first"[..]);
+        assert!(socket.incoming.is_empty());
+        assert!(
+            stack
+                .try_alloc_established_socket(LOCAL, REMOTE, State::Established)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn syn_sent_adopts_listener_and_simultaneous_open_handshakes() {
+        let [syn, ack, rst] = [TCP_FLAG_SYN, TCP_FLAG_ACK, TCP_FLAG_RST];
+        // Packets from the peer as (flags, seq, ack, payload), then the data
+        // recv returns and the (seq, ack) of our first data packet.
+        type Packet = (u8, u32, u32, &'static [u8]);
+        let cases: [(&[Packet], &[u8], _); 6] = [
+            (&[(syn | ack, 10, 90, b"")], b"", (90, 11)), // a listener answers
+            (
+                &[(syn, 10, 0, b""), (syn | ack, 10, 90, b"")],
+                b"",
+                (90, 11),
+            ), // SYNs cross
+            // Our SYN was lost, so the peer's ACK or first data completes it.
+            (&[(syn, 10, 0, b""), (ack, 11, 90, b"")], b"", (90, 11)),
+            (
+                &[(syn, 10, 0, b""), (ack, 11, 90, b"data")],
+                b"data",
+                (90, 11),
+            ),
+            (&[(syn, u32::MAX, 0, b""), (ack, 0, 90, b"")], b"", (90, 0)),
+            // Only the ACK right after the peer's SYN counts; resets are stale.
+            (
+                &[
+                    (ack, 7, 40, b""),
+                    (rst, 7, 0, b""),
+                    (syn, 10, 0, b""),
+                    (ack, 12, 40, b""),
+                    (ack, 11, 90, b""),
+                ],
+                b"",
+                (90, 11),
+            ),
+        ];
+        for (handshake, data, expected) in cases {
+            let tun = Arc::new(MockTun::default());
+            let stack = Stack::new(tun.clone(), None);
+            let socket = stack.try_alloc_established_socket(LOCAL, REMOTE, State::SynSent);
+            let socket = socket.unwrap();
+            let packets = handshake
+                .iter()
+                .map(|&(flags, seq, ack, payload)| inbound(flags, seq, ack, payload))
+                .collect();
+            assert_eq!(
+                recv_after(&stack, &socket, packets).await,
+                data,
+                "{handshake:?}"
+            );
+            socket.try_send(b"x").unwrap();
+            let (_, seq, ack, _) = sent(&tun).remove(0);
+            assert_eq!((seq, ack), expected, "{handshake:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sack_gap_is_zero_filled() {
+        // Peer ACK and SACK block, then the zero filler (seq, len) we send.
+        for (ack, left, right, filler) in [
+            (5000_u32, 5120_u32, 5300_u32, Some((5000, 120))),
+            (u32::MAX - 15, 16, 32, Some((u32::MAX - 15, 32))),
+            (5000, 4900, 5100, None),
+            (5000, 5000, 5100, None),
+            (5000, 5000 + (1 << 31), 5100 + (1 << 31), None),
+        ] {
+            let (stack, socket, tun) = accept(&[(TCP_FLAG_SYN, 10, 0, 0)]);
+            let block = [left.to_be_bytes(), right.to_be_bytes()].concat();
+            let payload = [
+                &[TCP_OPTION_SACK, 10][..],
+                &block,
+                &[TCP_OPTION_NOP; 2],
+                b"data",
+            ]
+            .concat();
+            let mut packet = inbound(TCP_FLAG_ACK, 11, ack, &payload).to_vec();
+            // Move the 12 option bytes from the payload into the TCP header.
+            let tcp = &mut packet[ETHERNET_HEADER_LEN + IPV4_HEADER_LEN..];
+            TcpPacket::new_unchecked(tcp).set_header_len(TCP_HEADER_LEN as u8 + 12);
+            let buf = recv_after(&stack, &socket, vec![packet.into()]).await;
+            assert_eq!(buf, &b"data"[..]);
+            let filler = filler.map(|(seq, len)| (TCP_FLAG_ACK, seq, 11, vec![0; len]));
+            assert_eq!(sent(&tun), Vec::from_iter(filler));
+        }
+    }
+
     #[tokio::test]
     async fn reader_task_closes_sockets_on_tun_recv_error() {
-        let tun = Arc::new(FailingTun::default());
+        let tun = Arc::new(MockTun::default());
         let mut stack = Stack::new(tun.clone(), None);
         let socket = stack
-            .try_alloc_established_socket(
-                SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 10_000),
-                SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), 20_000),
-                State::Established,
-            )
+            .try_alloc_established_socket(LOCAL, REMOTE, State::Established)
             .expect("socket allocation should succeed before tun failure");
 
         tun.fail();

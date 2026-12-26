@@ -73,6 +73,7 @@ impl ListenerSchemeRegistry {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn disable_ipv6_shadow(mut self, scheme: impl Into<String>) -> Self {
         self.no_ipv6_shadow.insert(normalize_scheme(scheme));
         self
@@ -159,7 +160,6 @@ where
     if external_factory.is_some_and(|factory| factory.supports_scheme("unix")) {
         schemes = schemes.support("unix", ListenerKind::External);
     }
-    schemes = schemes.disable_ipv6_shadow("faketcp");
 
     let plan = plan_listeners(config.request(self_id), &schemes);
     let mut transports = Vec::new();
@@ -348,7 +348,8 @@ fn should_add_ipv6_shadow_listener(
         && registry.allows_ipv6_shadow(url)
         && !is_url_host_ipv6(url)
         && is_url_host_unspecified(url)
-        && (url.scheme() != "quic" || !has_explicit_ipv6_listener(listeners, url))
+        && (!matches!(url.scheme(), "quic" | "faketcp")
+            || !has_explicit_ipv6_listener(listeners, url))
 }
 
 fn ipv6_shadow_listener(url: &Url) -> Result<Url, String> {
@@ -393,7 +394,6 @@ mod tests {
             .support("udp", ListenerKind::UdpSession)
             .support("quic", ListenerKind::UdpSession)
             .support("faketcp", ListenerKind::External)
-            .disable_ipv6_shadow("faketcp")
     }
 
     #[test]
@@ -611,6 +611,30 @@ mod tests {
     }
 
     #[test]
+    fn faketcp_shadow_respects_ipv6_setting_and_explicit_listener() {
+        let v4: Url = "faketcp://0.0.0.0:11013".parse().unwrap();
+        let v6: Url = "faketcp://[::]:11013".parse().unwrap();
+        for (urls, enabled, expected, shadow) in [
+            (vec![v4.clone()], true, 3, true),
+            (vec![v4.clone()], false, 2, false),
+            (vec![v4.clone(), v6.clone()], true, 3, false),
+            (vec![v6.clone(), v4], true, 3, false),
+        ] {
+            let plan = plan_listeners(
+                ListenerPlanRequest::new(uuid::Uuid::new_v4(), urls, enabled),
+                &registry(),
+            );
+            assert!(plan.failures.is_empty());
+            assert_eq!(plan.listeners.len(), expected);
+            assert_eq!(plan.listeners.iter().any(|l| !l.must_succeed), shadow);
+            if shadow {
+                assert_eq!(plan.listeners[2].url, v6);
+                assert_eq!(plan.listeners[2].kind, ListenerKind::External);
+            }
+        }
+    }
+
+    #[test]
     fn listener_plan_skips_ipv6_shadow_for_excluded_schemes() {
         let plan = plan_listeners(
             ListenerPlanRequest::new(
@@ -618,7 +642,7 @@ mod tests {
                 vec!["faketcp://0.0.0.0:11013".parse().unwrap()],
                 true,
             ),
-            &registry(),
+            &registry().disable_ipv6_shadow("faketcp"),
         );
 
         assert_eq!(plan.failures, Vec::new());
