@@ -71,6 +71,10 @@ where
         }
     }
 
+    pub(super) fn all_receivers_pending(&self) -> bool {
+        self.sockets.len() == self.max_socket_count
+    }
+
     pub fn started(&self) -> bool {
         !self.sockets.is_empty()
     }

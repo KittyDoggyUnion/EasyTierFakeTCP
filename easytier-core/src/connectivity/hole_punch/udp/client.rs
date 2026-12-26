@@ -27,7 +27,8 @@ use crate::{
 use super::{
     SelectPunchListener, SendPunchPacketBothEasySym, SendPunchPacketCone, SendPunchPacketEasySym,
     SendPunchPacketHardSym, UdpHolePunchRuntime, UdpHolePunchSignalError, UdpHolePunchSignaling,
-    UdpNatType, UdpPunchSocket, UdpSocketArray, prediction::forward_windows,
+    UdpNatType, UdpPunchSocket, UdpSocketArray,
+    prediction::{Observation, PortWindow, SAMPLE_BATCHES, predict_windows},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -41,7 +42,6 @@ pub enum UdpHolePunchClientError {
 pub type UdpHolePunchClientResult<T> = Result<T, UdpHolePunchClientError>;
 
 const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
-const MAPPING_SAMPLE_COUNT: usize = 8;
 // Bound the extra time before random punching, including all window RPCs.
 const PORT_PREDICTION_TIMEOUT: Duration = Duration::from_secs(5);
 const PORT_WINDOW_PRIMING_GRACE: Duration = Duration::from_secs(1);
@@ -348,21 +348,37 @@ where
         admission: PeerAdmission<'_>,
     ) -> anyhow::Result<SymPunchResult> {
         let context = self.runtime.socket_context().with_ip_version(IpVersion::V4);
-        let mut samples = Vec::with_capacity(MAPPING_SAMPLE_COUNT);
-        for _ in 0..MAPPING_SAMPLE_COUNT {
+        let count: usize = SAMPLE_BATCHES.iter().sum();
+        let mut samples = Vec::with_capacity(count);
+        for _ in 0..count {
             samples.push(
                 self.runtime
                     .bind_udp(UdpBindOptions::hole_punch_candidate().with_context(context.clone()))
                     .await?,
             );
         }
-        let observations = futures::future::join_all(
-            samples
-                .iter()
-                .map(|socket| sample_udp_mappings(socket.clone(), servers)),
-        )
-        .await;
-        let windows = forward_windows(observations.into_iter().flatten());
+        // Reuse the same eight sockets and destinations. A barrier between
+        // batches establishes order without assuming reply order within one.
+        let mut remaining = samples.as_slice();
+        let mut observations = Vec::with_capacity(count * servers.len());
+        for (batch, size) in SAMPLE_BATCHES.into_iter().enumerate() {
+            let (group, tail) = remaining.split_at(size);
+            remaining = tail;
+            let replies = futures::future::join_all(
+                group
+                    .iter()
+                    .map(|socket| sample_udp_mappings(socket.clone(), servers)),
+            )
+            .await;
+            observations.extend(replies.into_iter().flatten().map(|(target, mapped)| {
+                Observation {
+                    batch,
+                    target,
+                    mapped,
+                }
+            }));
+        }
+        let windows = predict_windows(&observations);
         tracing::info!(
             ?dst_peer_id,
             ?windows,
@@ -384,7 +400,7 @@ where
         admission: PeerAdmission<'_>,
         array: &UdpSocketArray<R>,
         remote: SocketAddr,
-        windows: Vec<(Ipv4Addr, u16, u16)>,
+        windows: Vec<PortWindow>,
     ) -> anyhow::Result<SymPunchResult> {
         let dst_peer_id = admission.peer;
         if windows.is_empty() {
@@ -397,15 +413,21 @@ where
         let window_timeout = PORT_WINDOW_PRIMING_GRACE / windows.len() as u32;
         let send_windows = {
             let signaling = self.signaling.clone();
-            async move |windows: &[(Ipv4Addr, u16, u16)]| {
-                for &(ip, base, count) in windows {
+            async move |windows: &[PortWindow]| {
+                for &PortWindow {
+                    ip,
+                    base,
+                    count,
+                    incremental,
+                } in windows
+                {
                     let request = SendPunchPacketEasySym {
                         listener_mapped_addr: remote,
                         public_ips: vec![ip],
                         transaction_id: tid,
                         base_port_num: base.into(),
                         max_port_num: count.into(),
-                        is_incremental: true,
+                        is_incremental: incremental,
                     };
                     let rpc = signaling.send_punch_packet_easy_sym(dst_peer_id, request);
                     match timeout(window_timeout, rpc).await {
@@ -730,6 +752,40 @@ where
     }
 }
 
+// Local to a single peer task. A miss is eligible for exactly the next
+// attempt, never reused after a busy response, RPC error or task restart.
+#[derive(Default)]
+pub(super) struct EasySymRound {
+    pub(super) busy: bool,
+    miss: Option<MissedBases>,
+}
+
+#[derive(Clone, Copy)]
+struct MissedBases {
+    local: SocketAddr,
+    remote: SocketAddr,
+    at: Instant,
+}
+
+fn easy_sym_target(base: SocketAddr, increasing: bool, prior: Option<SocketAddr>) -> u16 {
+    if let Some(previous) = prior
+        && let Some(port) = super::prediction::retry_port(
+            previous,
+            base,
+            increasing,
+            UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM as u16,
+            DST_PORT_OFFSET,
+        )
+    {
+        tracing::debug!(
+            offset = port.abs_diff(base.port()),
+            "using easy symmetric retry offset"
+        );
+        return port;
+    }
+    apply_peer_easy_sym_port_offset(base.port(), increasing)
+}
+
 pub struct UdpBothEasySymPunchClient<R, S>
 where
     R: UdpHolePunchRuntime,
@@ -753,16 +809,17 @@ where
         }
     }
 
-    #[tracing::instrument(ret, skip(self, sink))]
+    #[tracing::instrument(ret, skip(self, sink, round))]
     pub(super) async fn do_hole_punching(
         &self,
         dst_peer_id: PeerId,
         my_nat_info: UdpNatType,
         peer_nat_info: UdpNatType,
-        is_busy: &mut bool,
+        round: &mut EasySymRound,
         sink: &impl super::UdpHolePunchTransportSink,
     ) -> UdpHolePunchClientResult<SymPunchResult> {
-        *is_busy = false;
+        round.busy = false;
+        let previous = round.miss.take();
 
         let udp_array = UdpSocketArray::new_with_context(
             UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM,
@@ -778,6 +835,11 @@ where
                 return Err(anyhow::anyhow!("ipv6 is not supported").into());
             }
         };
+        let enhanced = self.runtime.enhanced_punch(dst_peer_id);
+        let previous = previous.filter(|old| {
+            enhanced
+                && old.at.elapsed() <= Duration::from_millis(u64::from(REMOTE_WAIT_TIME_MS) * 4)
+        });
         let me_is_incremental = my_nat_info
             .get_inc_of_easy_sym()
             .ok_or(anyhow::anyhow!("me_is_incremental is required"))?;
@@ -795,9 +857,10 @@ where
                 SendPunchPacketBothEasySym {
                     transaction_id: tid,
                     public_ip: my_public_ip,
-                    dst_port_num: apply_peer_easy_sym_port_offset(
-                        cur_mapped_addr.port(),
+                    dst_port_num: easy_sym_target(
+                        cur_mapped_addr,
                         me_is_incremental,
+                        previous.map(|m| m.local),
                     ) as u32,
                     udp_socket_count: UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM as u32,
                     wait_time_ms: REMOTE_WAIT_TIME_MS as u32,
@@ -806,7 +869,7 @@ where
             .await?;
 
         if remote_ret.is_busy {
-            *is_busy = true;
+            round.busy = true;
             return Err(anyhow::anyhow!("remote is busy").into());
         }
 
@@ -816,9 +879,11 @@ where
 
         let now = Instant::now();
         let punch_packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
-        remote_mapped_addr.set_port(apply_peer_easy_sym_port_offset(
-            remote_mapped_addr.port(),
+        let remote_base = remote_mapped_addr;
+        remote_mapped_addr.set_port(easy_sym_target(
+            remote_base,
             peer_is_incremental,
+            previous.map(|m| m.remote),
         ));
         tracing::debug!(
             ?remote_mapped_addr,
@@ -826,7 +891,7 @@ where
             "start send hole punch packet for both easy sym"
         );
 
-        if self.runtime.enhanced_punch(dst_peer_id) {
+        if enhanced {
             defer! { udp_array.remove_interest_tid(tid); }
             let budget = Duration::from_millis((REMOTE_WAIT_TIME_MS + 1000).into());
             let attempt = confirm_candidates(
@@ -842,9 +907,23 @@ where
                     sink,
                 },
             );
-            return Ok(timeout(budget, attempt)
+            let result = timeout(budget, attempt)
                 .await
-                .unwrap_or(Ok(SymPunchResult::Pending(None)))?);
+                .unwrap_or(Ok(SymPunchResult::Pending(None)))?;
+            // This array is never refilled during a both-easy round. Any hit
+            // or receive error removes a socket, even if admission later fails.
+            if matches!(&result, SymPunchResult::Pending(None))
+                && previous.is_none()
+                && udp_array.all_receivers_pending()
+                && self.runtime.enhanced_punch(dst_peer_id)
+            {
+                round.miss = Some(MissedBases {
+                    local: cur_mapped_addr,
+                    remote: remote_base,
+                    at: now,
+                });
+            }
+            return Ok(result);
         }
 
         while now.elapsed().as_millis() < (REMOTE_WAIT_TIME_MS + 1000).into() {
@@ -1426,7 +1505,12 @@ mod tests {
         let remote = SocketAddr::from(([127, 0, 0, 1], 30000));
         let windows = [10000, 20000, 30000, 40000]
             .into_iter()
-            .map(|base| (Ipv4Addr::new(192, 0, 2, 1), base, 16))
+            .map(|base| PortWindow {
+                ip: Ipv4Addr::new(192, 0, 2, 1),
+                base,
+                count: 16,
+                incremental: base != 40000,
+            })
             .collect();
 
         let result = timeout(
@@ -1450,6 +1534,8 @@ mod tests {
         assert_eq!(requests[0].base_port_num, 10000);
         assert_eq!(requests[1].base_port_num, 20000);
         assert_eq!(requests[3].base_port_num, 40000);
+        assert!(requests[0].is_incremental);
+        assert!(!requests[3].is_incremental);
     }
 
     #[tokio::test]
@@ -1777,13 +1863,13 @@ mod tests {
             Arc::new(MockStunInfoProvider::default()),
         );
         let scenario = async {
-            let mut is_busy = false;
+            let mut round = EasySymRound::default();
             let sink = Admission::default();
             let session = client.do_hole_punching(
                 2,
                 NatType::SymmetricEasyInc.into(),
                 NatType::SymmetricEasyInc.into(),
-                &mut is_busy,
+                &mut round,
                 &sink,
             );
             let inject = async {
@@ -1927,12 +2013,12 @@ mod tests {
             Arc::new(RecordingSignaling::new(0)),
             Arc::new(MockStunInfoProvider::default()),
         );
-        let mut busy = false;
+        let mut round = EasySymRound::default();
         let operation = client.do_hole_punching(
             2,
             NatType::SymmetricEasyInc.into(),
             NatType::SymmetricEasyInc.into(),
-            &mut busy,
+            &mut round,
             &sink,
         );
         let inject = async {
@@ -2069,7 +2155,7 @@ mod tests {
                 2,
                 NatType::SymmetricEasyInc.into(),
                 NatType::SymmetricEasyInc.into(),
-                &mut false,
+                &mut EasySymRound::default(),
                 &Admission::default(),
             ),
         )
@@ -2077,6 +2163,268 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(matches!(result, SymPunchResult::Admitted));
+    }
+
+    #[test]
+    fn retry_needs_consistent_direction_exit_and_unambiguous_spacing() {
+        let addr = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        for (delta, offset) in [
+            (28, 20),
+            (56, 20),
+            (84, 24),
+            (112, 20),
+            (140, 20),
+            (168, 24),
+            (196, 21),
+            (224, 20),
+            (0, 20),
+            (1000, 20),
+        ] {
+            let base = addr(20000);
+            assert_eq!(
+                easy_sym_target(base, true, Some(addr(20000 - delta))),
+                20000 + offset
+            );
+            assert_eq!(
+                easy_sym_target(base, false, Some(addr(20000 + delta))),
+                20000 - offset
+            );
+        }
+        assert_eq!(easy_sym_target(addr(20000), true, Some(addr(20084))), 20020);
+        assert_eq!(
+            easy_sym_target(
+                addr(20000),
+                true,
+                Some(SocketAddr::from(([192, 0, 2, 2], 19916)))
+            ),
+            20020
+        );
+        assert_eq!(easy_sym_target(addr(65520), true, Some(addr(65436))), 65535);
+        assert_eq!(easy_sym_target(addr(1044), false, Some(addr(1128))), 1024);
+        assert_eq!(easy_sym_target(addr(20000), true, None), 20020);
+    }
+
+    fn prior_miss() -> EasySymRound {
+        EasySymRound {
+            busy: false,
+            miss: Some(MissedBases {
+                local: SocketAddr::from(([203, 0, 113, 1], 9916)),
+                remote: SocketAddr::from(([127, 0, 0, 1], 40312)),
+                at: Instant::now(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_packet_and_socket_budget_and_derives_each_direction_separately() {
+        for legacy in [false, true] {
+            let runtime = Arc::new(MockRuntime {
+                legacy,
+                ..MockRuntime::new()
+            });
+            let signaling = Arc::new(RecordingSignaling::new(0));
+            let client = UdpBothEasySymPunchClient::new(
+                runtime.clone(),
+                signaling.clone(),
+                Arc::new(MockStunInfoProvider::default()),
+            );
+            let mut state = prior_miss();
+            let sink = Admission::default();
+            let result = timeout(
+                Duration::from_millis(350),
+                client.do_hole_punching(
+                    2,
+                    NatType::SymmetricEasyInc.into(),
+                    NatType::SymmetricEasyDec.into(),
+                    &mut state,
+                    &sink,
+                ),
+            );
+            let inspect = async {
+                loop {
+                    let target = {
+                        let sockets = runtime.sockets.lock().unwrap();
+                        sockets
+                            .iter()
+                            .filter_map(|s| s.upgrade())
+                            .find_map(|s| s.sent.lock().unwrap().first().map(|(_, a)| a.port()))
+                    };
+                    if let Some(port) = target {
+                        assert_eq!(port, if legacy { 40124 } else { 40120 });
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            let (timed, seen) = tokio::join!(result, timeout(Duration::from_secs(1), inspect));
+            assert!(timed.is_err());
+            seen.expect("local sends");
+            assert!(state.miss.is_none());
+            assert_eq!(
+                runtime.bind_count.load(Ordering::Relaxed),
+                UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM
+            );
+            let requests = signaling.both_requests.lock().await;
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].dst_port_num, if legacy { 10020 } else { 10024 });
+            assert_eq!(requests[0].udp_socket_count, 25);
+            assert_eq!(requests[0].wait_time_ms, 5000);
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_hint_expires_and_is_consumed_even_when_the_peer_is_busy() {
+        for expired in [false, true] {
+            let signaling = Arc::new(RecordingSignaling::new(0).with_both_response(
+                super::super::SendPunchPacketBothEasySymResponse {
+                    is_busy: true,
+                    base_mapped_addr: None,
+                },
+            ));
+            let runtime = Arc::new(MockRuntime::new());
+            let client = UdpBothEasySymPunchClient::new(
+                runtime.clone(),
+                signaling.clone(),
+                Arc::new(MockStunInfoProvider::default()),
+            );
+            let mut round = prior_miss();
+            if expired {
+                let hint = round.miss.as_mut().unwrap();
+                hint.at = hint.at.checked_sub(Duration::from_secs(21)).unwrap();
+            }
+            for _ in 0..2 {
+                let ret = client
+                    .do_hole_punching(
+                        2,
+                        NatType::SymmetricEasyInc.into(),
+                        NatType::SymmetricEasyDec.into(),
+                        &mut round,
+                        &Admission::default(),
+                    )
+                    .await;
+                assert!(ret.is_err() && round.busy);
+                assert!(round.miss.is_none());
+            }
+            let calls = signaling.both_requests.lock().await;
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].dst_port_num, if expired { 10020 } else { 10024 });
+            assert_eq!(calls[1].dst_port_num, 10020);
+            assert_candidates_released(&runtime).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_peer_is_not_a_miss_and_does_not_train_the_next_retry() {
+        let runtime = Arc::new(MockRuntime {
+            required_punch_packets: 1,
+            ..MockRuntime::new()
+        });
+        let client = UdpBothEasySymPunchClient::new(
+            runtime.clone(),
+            Arc::new(RecordingSignaling::new(0)),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let sink = Admission {
+            reject: usize::MAX,
+            ..Default::default()
+        };
+        let mut round = EasySymRound::default();
+        let result = client
+            .do_hole_punching(
+                2,
+                NatType::SymmetricEasyInc.into(),
+                NatType::SymmetricEasyInc.into(),
+                &mut round,
+                &sink,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, SymPunchResult::Pending(None)));
+        assert!(sink.attempts.load(Ordering::Relaxed) > 0);
+        assert_eq!(sink.accepted_port.load(Ordering::Relaxed), 0);
+        assert!(!round.busy && round.miss.is_none());
+        assert_candidates_released(&runtime).await;
+    }
+
+    #[tokio::test]
+    async fn unexpected_source_ip_cannot_redirect_the_session_to_a_new_port() {
+        let runtime = Arc::new(MockRuntime::new());
+        let client = UdpBothEasySymPunchClient::new(
+            runtime.clone(),
+            Arc::new(RecordingSignaling::new(0)),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let mut round = EasySymRound::default();
+        let sink = Admission::default();
+        let connect = client.do_hole_punching(
+            2,
+            NatType::SymmetricEasyInc.into(),
+            NatType::SymmetricEasyInc.into(),
+            &mut round,
+            &sink,
+        );
+        let inject = async {
+            loop {
+                let sent = runtime
+                    .sockets
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|s| s.upgrade())
+                    .find_map(|s| {
+                        let packet = s.sent.lock().unwrap().first().cloned()?;
+                        Some((s, packet))
+                    });
+                if let Some((socket, (packet, original))) = sent {
+                    socket
+                        .incoming
+                        .lock()
+                        .unwrap()
+                        .push_back((packet, SocketAddr::from(([192, 0, 2, 17], 24680))));
+                    socket.incoming_notify.notify_one();
+                    return original;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let (res, original) = timeout(Duration::from_secs(2), async {
+            tokio::join!(connect, inject)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(res.unwrap(), SymPunchResult::Admitted));
+        assert_eq!(
+            sink.accepted_port.load(Ordering::Relaxed),
+            original.port() as usize
+        );
+        assert!(round.miss.is_none());
+        assert_candidates_released(&runtime).await;
+    }
+
+    #[tokio::test]
+    async fn empty_round_is_the_only_source_of_a_single_use_retry_hint() {
+        let runtime = Arc::new(MockRuntime::new());
+        let client = UdpBothEasySymPunchClient::new(
+            runtime,
+            Arc::new(RecordingSignaling::new(0)),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let mut state = EasySymRound::default();
+        let sink = Admission::default();
+        let result = client
+            .do_hole_punching(
+                2,
+                NatType::SymmetricEasyInc.into(),
+                NatType::SymmetricEasyDec.into(),
+                &mut state,
+                &sink,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, SymPunchResult::Pending(None)));
+        let hint = state.miss.as_ref().unwrap();
+        assert_eq!(hint.local.port(), 10000);
+        assert_eq!(hint.remote.port(), 40144);
     }
 
     #[tokio::test]
@@ -2092,19 +2440,20 @@ mod tests {
         let client =
             UdpBothEasySymPunchClient::new(runtime.clone(), signaling.clone(), stun.clone());
 
-        let mut is_busy = false;
+        let mut round = EasySymRound::default();
         let err = client
             .do_hole_punching(
                 2,
                 NatType::SymmetricEasyInc.into(),
                 NatType::SymmetricEasyDec.into(),
-                &mut is_busy,
+                &mut round,
                 &Admission::default(),
             )
             .await
             .unwrap_err();
 
-        assert!(is_busy);
+        assert!(round.busy);
+        assert!(round.miss.is_none());
         assert!(err.to_string().contains("remote is busy"));
         assert_eq!(stun.port_mapping_count.load(Ordering::Relaxed), 1);
         assert_eq!(

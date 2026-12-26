@@ -375,6 +375,7 @@ where
         let mut backoff =
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
 
+        let mut round = super::client::EasySymRound::default();
         loop {
             if !self.wait_for_turn(&mut backoff, task_info).await {
                 break;
@@ -400,7 +401,6 @@ where
                 }
             }
 
-            let mut is_busy = false;
             let attempt =
                 self.peer_source
                     .punches()
@@ -412,7 +412,7 @@ where
                         task_info.dst_peer_id,
                         task_info.my_nat_type,
                         task_info.dst_nat_type,
-                        &mut is_busy,
+                        &mut round,
                         self.transport_sink.as_ref(),
                     )
                     .await
@@ -427,7 +427,7 @@ where
             };
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
-            if is_busy {
+            if round.busy {
                 attempt.finish(Reason::Retry);
                 backoff.rollback();
             } else if self

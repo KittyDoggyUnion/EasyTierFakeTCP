@@ -701,7 +701,7 @@ where
 pub(crate) async fn sample_udp_mappings<S: VirtualUdpSocket>(
     socket: Arc<S>,
     servers: &[SocketAddr],
-) -> Vec<SocketAddr> {
+) -> Vec<(SocketAddr, SocketAddr)> {
     let mut clients = StunClientBuilder::new(socket);
     let probes = servers.iter().map(|server| {
         let mut client = clients.new_stun_client(*server);
@@ -714,7 +714,7 @@ pub(crate) async fn sample_udp_mappings<S: VirtualUdpSocket>(
         .into_iter()
         .flatten()
         .filter(|r| r.recv_from_addr == r.stun_server_addr)
-        .filter_map(|r| r.mapped_socket_addr)
+        .filter_map(|r| Some((r.stun_server_addr, r.mapped_socket_addr?)))
         .collect()
 }
 
