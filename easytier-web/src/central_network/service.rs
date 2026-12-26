@@ -176,6 +176,8 @@ pub struct MemberInfo {
     pub online: bool,
     pub running: Option<bool>,
     pub runtime_virtual_ipv4: Option<String>,
+    pub direct_rules_applied: Option<bool>,
+    pub enhanced_udp_punch_enabled: Option<bool>,
     pub version: Option<String>,
     pub error_msg: Option<String>,
     pub has_override: bool,
@@ -703,17 +705,30 @@ impl CentralNetworkService {
             .unwrap_or_default())
     }
 
-    pub async fn set_member_config(
+    #[cfg(test)]
+    async fn set_member_config(
         &self,
         user_id: UserIdInDb,
         network_id: Uuid,
         device_id: Uuid,
         config: NetworkConfig,
     ) -> Result<MemberInfo, CentralNetworkServiceError> {
+        self.save_member_edits(user_id, network_id, device_id, config, None)
+            .await
+    }
+
+    pub async fn save_member_edits(
+        &self,
+        user_id: UserIdInDb,
+        network_id: Uuid,
+        device_id: Uuid,
+        config: NetworkConfig,
+        edited_direct_targets: Option<Vec<Uuid>>,
+    ) -> Result<MemberInfo, CentralNetworkServiceError> {
         let _mutation = self.mutation_lock.lock().await;
         let mut intent = self.load(user_id, network_id).await?;
         let position = member_position(&intent, device_id)?;
-        intent.members[position].config_override = Some(config);
+        update_member_overrides(&mut intent, position, config, edited_direct_targets)?;
         sync_member_credential_proxy_cidrs(&mut intent, position)?;
         self.persist(intent).await?;
         self.member_info(user_id, network_id, device_id).await
@@ -728,7 +743,16 @@ impl CentralNetworkService {
         let _mutation = self.mutation_lock.lock().await;
         let mut intent = self.load(user_id, network_id).await?;
         let position = member_position(&intent, device_id)?;
-        intent.members[position].config_override = None;
+        let member = &mut intent.members[position];
+        // Reset node-specific options without deleting shared pair choices.
+        member.config_override = member
+            .config_override
+            .take()
+            .and_then(|cfg| cfg.direct_rules)
+            .map(|rules| NetworkConfig {
+                direct_rules: Some(rules),
+                ..Default::default()
+            });
         sync_member_credential_proxy_cidrs(&mut intent, position)?;
         self.persist(intent).await?;
         Ok(())
@@ -944,6 +968,8 @@ impl CentralNetworkService {
             .is_some();
         let mut running = None;
         let mut runtime_virtual_ipv4 = None;
+        let mut direct_rules_applied = None;
+        let mut enhanced_udp_punch_enabled = None;
         let mut error_msg = None;
         if online {
             match self
@@ -956,6 +982,22 @@ impl CentralNetworkService {
                         member_runtime_fields(&response, network_id)
                     {
                         running = Some(is_running);
+                        if let Some(snapshot) = response
+                            .info
+                            .as_ref()
+                            .and_then(|info| info.map.get(&network_id.to_string()))
+                            && is_running
+                            && snapshot.sampled_at_ms != 0
+                        {
+                            enhanced_udp_punch_enabled = snapshot.enhanced_udp_punch_enabled;
+                            direct_rules_applied = Some(
+                                snapshot.applied_direct_rules.as_ref()
+                                    == member
+                                        .config_override
+                                        .as_ref()
+                                        .and_then(|cfg| cfg.direct_rules.as_ref()),
+                            );
+                        }
                         runtime_virtual_ipv4 = virtual_ipv4;
                         error_msg = runtime_error;
                     }
@@ -987,6 +1029,8 @@ impl CentralNetworkService {
             online,
             running,
             runtime_virtual_ipv4,
+            direct_rules_applied,
+            enhanced_udp_punch_enabled,
             version: device.map(|device| device.easytier_version.clone()),
             error_msg,
             has_override: member.config_override.is_some(),
@@ -1273,6 +1317,98 @@ fn random_secret() -> String {
     let mut secret = [0u8; 32];
     OsRng.fill_bytes(&mut secret);
     base64::engine::general_purpose::STANDARD.encode(secret)
+}
+
+/// One controller mutation writes both ends of each pair, then the normal
+/// compiler validates the whole candidate before the database transaction.
+fn update_member_overrides(
+    intent: &mut CentralNetworkIntent,
+    index: usize,
+    mut config: NetworkConfig,
+    edited_direct_targets: Option<Vec<Uuid>>,
+) -> Result<(), CentralNetworkServiceError> {
+    use easytier::proto::common::{DirectRule, DirectRules};
+    let me = intent.members[index].id;
+    let previous = intent.members[index].config_override.as_ref();
+    if config.enable_enhanced_udp_punch.is_none() {
+        config.enable_enhanced_udp_punch = previous.and_then(|cfg| cfg.enable_enhanced_udp_punch);
+    }
+    if let Some(mut requested) = config.direct_rules.take() {
+        requested.member_id = Some(me.to_string());
+        if let Some(edited) = edited_direct_targets {
+            // Only rows the editor actually changed may overwrite a simultaneous
+            // edit from another member's dialog. Empty on an edited row means Auto.
+            let changed: BTreeSet<_> = edited.into_iter().map(|id| id.to_string()).collect();
+            requested.rules.retain(|r| changed.contains(&r.target));
+            if let Some(saved) = previous.and_then(|cfg| cfg.direct_rules.as_ref()) {
+                requested.rules.extend(
+                    saved
+                        .rules
+                        .iter()
+                        .filter(|r| !changed.contains(&r.target))
+                        .cloned(),
+                );
+            }
+        }
+        easytier_core::config::direct::validate_rules(&requested, intent.id)
+            .map_err(|e| CentralNetworkServiceError::Invalid(e.to_string()))?;
+        let ids: BTreeSet<_> = intent
+            .members
+            .iter()
+            .map(|member| member.id.to_string())
+            .collect();
+        if requested
+            .rules
+            .iter()
+            .any(|rule| !ids.contains(&rule.target))
+        {
+            return Err(CentralNetworkServiceError::Invalid(
+                "direct rule refers to a non-member".into(),
+            ));
+        }
+        requested.rules.sort_by(|a, b| a.target.cmp(&b.target));
+        config.direct_rules = (!requested.rules.is_empty()).then_some(requested.clone());
+        let own_id = me.to_string();
+        for other in intent.members.iter_mut().filter(|m| m.id != me) {
+            let other_id = other.id.to_string();
+            let requested_pair = requested.rules.iter().find(|r| r.target == other_id);
+            let Some(override_config) = (if requested_pair.is_some() {
+                Some(other.config_override.get_or_insert_with(Default::default))
+            } else {
+                other.config_override.as_mut()
+            }) else {
+                continue;
+            };
+            if override_config.direct_rules.is_none() && requested_pair.is_none() {
+                continue;
+            }
+            let rules = override_config
+                .direct_rules
+                .get_or_insert_with(|| DirectRules {
+                    member_id: Some(other_id),
+                    rules: Vec::new(),
+                });
+            rules.rules.retain(|rule| rule.target != own_id);
+            if let Some(pair) = requested_pair {
+                rules.rules.push(DirectRule {
+                    target: own_id.clone(),
+                    mode: pair.mode.clone(),
+                });
+                rules.rules.sort_by(|a, b| a.target.cmp(&b.target));
+            }
+            if rules.rules.is_empty() {
+                override_config.direct_rules = None;
+                if *override_config == NetworkConfig::default() {
+                    other.config_override = None;
+                }
+            }
+        }
+    } else {
+        // A legacy editor cannot express a rule. Omission never deletes it.
+        config.direct_rules = previous.and_then(|c| c.direct_rules.clone());
+    }
+    intent.members[index].config_override = Some(config);
+    Ok(())
 }
 
 fn member_runtime_fields(
@@ -2807,6 +2943,153 @@ mod tests {
                 .await,
             Err(CentralNetworkServiceError::Conflict(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn pair_rules_are_bidirectional_preserved_for_older_forms_and_removed_with_member() {
+        use easytier::proto::common::{DirectRule, DirectRules};
+        let (service, user, _) = service().await;
+        let devices = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        for id in &devices {
+            register_device(&service, user, *id).await;
+        }
+        let network = service
+            .create_network(user, standalone_settings(), None)
+            .await
+            .unwrap();
+        let net = Uuid::parse_str(&network.network_id).unwrap();
+        service
+            .add_members(
+                user,
+                net,
+                AddMembersReq {
+                    device_ids: devices.iter().map(ToString::to_string).collect(),
+                    temporary: false,
+                    ttl_seconds: None,
+                },
+            )
+            .await
+            .unwrap();
+        let intent = service.load(user, net).await.unwrap();
+        let id = |d| {
+            intent.members[member_position(&intent, d).unwrap()]
+                .id
+                .to_string()
+        };
+        let [a, b, c] = devices;
+        let form = |target: String| NetworkConfig {
+            direct_rules: Some(DirectRules {
+                member_id: None,
+                rules: vec![DirectRule {
+                    target,
+                    mode: "only_faketcp".into(),
+                }],
+            }),
+            ..Default::default()
+        };
+        service
+            .set_member_config(user, net, a, form(id(b)))
+            .await
+            .unwrap();
+        let remote = service
+            .get_member_config(user, net, b)
+            .await
+            .unwrap()
+            .direct_rules
+            .unwrap();
+        assert_eq!(remote.member_id, Some(id(b)));
+        assert_eq!(remote.rules[0].target, id(a));
+        // A's form predates the A-B rule. Only A-C was edited and then cleared.
+        let changed = Some(vec![Uuid::parse_str(&id(c)).unwrap()]);
+        service
+            .save_member_edits(user, net, a, form(id(c)), changed.clone())
+            .await
+            .unwrap();
+        let both = service
+            .get_member_config(user, net, a)
+            .await
+            .unwrap()
+            .direct_rules
+            .unwrap();
+        assert_eq!(both.rules.len(), 2);
+        assert_eq!(
+            service
+                .get_member_config(user, net, b)
+                .await
+                .unwrap()
+                .direct_rules
+                .as_ref(),
+            Some(&remote)
+        );
+        let clear = NetworkConfig {
+            direct_rules: Some(DirectRules::default()),
+            ..Default::default()
+        };
+        service
+            .save_member_edits(user, net, a, clear, changed)
+            .await
+            .unwrap();
+        let remaining = service
+            .get_member_config(user, net, a)
+            .await
+            .unwrap()
+            .direct_rules
+            .unwrap();
+        assert_eq!(remaining.rules.len(), 1);
+        assert_eq!(remaining.rules[0].target, id(b));
+        assert_eq!(remote.rules[0].mode, "only_faketcp");
+        assert!(
+            service
+                .get_member_config(user, net, c)
+                .await
+                .unwrap()
+                .direct_rules
+                .is_none()
+        );
+        assert!(
+            service
+                .set_member_config(user, net, a, form(Uuid::new_v4().to_string()))
+                .await
+                .is_err()
+        );
+        service
+            .set_member_config(
+                user,
+                net,
+                b,
+                NetworkConfig {
+                    hostname: Some("v1 editor".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            service
+                .get_member_config(user, net, b)
+                .await
+                .unwrap()
+                .direct_rules,
+            Some(remote)
+        );
+        service.clear_member_config(user, net, b).await.unwrap();
+        assert!(
+            service
+                .get_member_config(user, net, b)
+                .await
+                .unwrap()
+                .direct_rules
+                .is_some()
+        );
+        service.remove_member(user, net, a).await.unwrap();
+        assert!(
+            service
+                .get_member_config(user, net, b)
+                .await
+                .unwrap()
+                .direct_rules
+                .is_none()
+        );
     }
 
     #[tokio::test]

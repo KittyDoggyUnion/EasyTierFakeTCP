@@ -73,6 +73,8 @@ pub trait ConfigLoader: Send + Sync {
     fn get_hostname(&self) -> String;
     fn set_hostname(&self, name: Option<String>);
 
+    fn get_direct_rules(&self) -> Option<crate::proto::common::DirectRules>;
+    fn set_direct_rules(&self, rules: Option<crate::proto::common::DirectRules>);
     fn get_dns(&self) -> Option<DnsConfig>;
     fn set_dns(&self, dns: Option<DnsConfig>);
 
@@ -454,8 +456,11 @@ struct Config {
     netns: Option<String>,
     hostname: Option<String>,
     dns: Option<DnsConfig>,
+    direct_rules: Option<crate::proto::common::DirectRules>,
     instance_name: Option<String>,
     instance_id: Option<uuid::Uuid>,
+    #[serde(skip)]
+    generated_instance_id: bool,
     ipv4: Option<String>,
     ipv6: Option<String>,
     ipv6_public_addr_provider: Option<bool>,
@@ -549,6 +554,11 @@ impl Default for TomlConfig {
 }
 
 impl TomlConfig {
+    pub(crate) fn has_persistent_instance_id(&self) -> bool {
+        let config = self.config.lock().unwrap();
+        !config.generated_instance_id && config.instance_id.is_some_and(|id| !id.is_nil())
+    }
+
     fn normalize_config_source(config: &mut Config) {
         if matches!(
             config.source.as_ref().map(|source| source.source),
@@ -721,6 +731,14 @@ impl ConfigLoader for TomlConfig {
         self.config.lock().unwrap().hostname = name;
     }
 
+    fn get_direct_rules(&self) -> Option<crate::proto::common::DirectRules> {
+        self.config.lock().unwrap().direct_rules.clone()
+    }
+
+    fn set_direct_rules(&self, rules: Option<crate::proto::common::DirectRules>) {
+        self.config.lock().unwrap().direct_rules = rules;
+    }
+
     fn get_dns(&self) -> Option<DnsConfig> {
         self.config.lock().unwrap().dns.clone()
     }
@@ -886,13 +904,18 @@ impl ConfigLoader for TomlConfig {
             None => {
                 let id = uuid::Uuid::new_v4();
                 locked_config.instance_id = Some(id);
+                locked_config.generated_instance_id = true;
                 id
             }
         }
     }
 
     fn set_id(&self, id: uuid::Uuid) {
-        self.config.lock().unwrap().instance_id = Some(id);
+        let mut config = self.config.lock().unwrap();
+        if config.instance_id != Some(id) {
+            config.generated_instance_id = false;
+        }
+        config.instance_id = Some(id);
     }
 
     fn get_network_identity(&self) -> NetworkIdentity {

@@ -24,6 +24,37 @@ impl BackOff {
         self.current_idx = self.current_idx.saturating_sub(1);
     }
 
+    /// With a pair override, two eligible peers use opposite first turns.
+    /// This is a head start, not an initiator restriction. A legacy, disabled
+    /// or unreachable peer cannot prevent our own subsequent attempt.
+    pub(super) async fn wait_for_punch(
+        &mut self,
+        source: &(impl super::diagnostics::PunchSource + Sync),
+        peer: crate::config::PeerId,
+        protocol: &'static str,
+        other_first: bool,
+    ) -> bool {
+        use super::diagnostics::PunchPolicy as _;
+        let initial = self.current_idx == 0;
+        self.sleep_for_next_backoff().await;
+        if source.policies().mode(peer).target().is_none() {
+            return true;
+        }
+        if initial && (other_first || source.defer_fallback(peer, protocol)) {
+            // Do not consume the normal retry schedule or create a second
+            // attempt when a suitable tunnel arrived while we were waiting.
+            crate::foundation::time::sleep(crate::foundation::time::Duration::from_millis(
+                self.backoffs_ms[0],
+            ))
+            .await;
+        }
+        let Some(target) = source.policies().mode(peer).target() else {
+            return true;
+        };
+        !source.has_protocol(peer, protocol)
+            && (target == protocol || !source.has_protocol(peer, target))
+    }
+
     pub async fn sleep_for_next_backoff(&mut self) {
         let backoff = self.next_backoff();
         if backoff > 0 {

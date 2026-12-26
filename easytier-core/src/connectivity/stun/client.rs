@@ -257,7 +257,11 @@ where
             return Ok((message, packet.addr));
         }
 
-        anyhow::bail!("timed out waiting for STUN response")
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out waiting for STUN response",
+        )
+        .into())
     }
 
     fn extract_mapped_addr(message: &Message<Attribute>) -> Option<SocketAddr> {
@@ -390,6 +394,13 @@ where
 pub enum StunTransport {
     Udp,
     Tcp,
+}
+
+pub(super) fn is_probe_timeout(error: &anyhow::Error) -> bool {
+    error.is::<crate::foundation::time::error::Elapsed>()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
 }
 
 #[derive(Debug, Clone)]
@@ -686,6 +697,27 @@ where
     }
 }
 
+/// Sample each destination on the same candidate before handing receive ownership to the puncher.
+pub(crate) async fn sample_udp_mappings<S: VirtualUdpSocket>(
+    socket: Arc<S>,
+    servers: &[SocketAddr],
+) -> Vec<SocketAddr> {
+    let mut clients = StunClientBuilder::new(socket);
+    let probes = servers.iter().map(|server| {
+        let mut client = clients.new_stun_client(*server);
+        client.resp_timeout = Duration::from_millis(600);
+        client.bind_request(false, false)
+    });
+    let replies = futures::future::join_all(probes).await;
+    clients.stop().await;
+    replies
+        .into_iter()
+        .flatten()
+        .filter(|r| r.recv_from_addr == r.stun_server_addr)
+        .filter_map(|r| r.mapped_socket_addr)
+        .collect()
+}
+
 pub(super) async fn udp_bind_request<S>(
     socket: Arc<S>,
     stun_server: SocketAddr,
@@ -916,6 +948,7 @@ where
 
         let mut responses = Vec::new();
         let mut source_addr = None;
+        let mut all_timed_out = !stun_servers.is_empty();
         let mut selected_source_port = (source_port != 0).then_some(source_port);
         for server in stun_servers {
             let response = TcpStunClient::new(
@@ -926,6 +959,9 @@ where
             )
             .bind_request()
             .await;
+            if let Err(error) = &response {
+                all_timed_out &= is_probe_timeout(error);
+            }
             if let Ok(response) = response {
                 if selected_source_port.is_none() {
                     selected_source_port = Some(response.local_addr.port());
@@ -938,6 +974,11 @@ where
             }
         }
 
+        if source_addr.is_none() && all_timed_out {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "no TCP STUN response").into(),
+            );
+        }
         let source_addr = source_addr.context("no TCP STUN response")?;
         Ok(StunNatTypeDetectResult::new(
             StunTransport::Tcp,

@@ -207,6 +207,42 @@ impl PeerMap {
         Ok(())
     }
 
+    pub(crate) fn requires_real_relay(&self, packet: &ZCPacket, dest: PeerId) -> bool {
+        packet.peer_manager_header().is_some_and(|hdr| {
+            hdr.from_peer_id.get() == self.my_peer_id
+                && hdr.to_peer_id.get() == dest
+                && crate::peers::traffic_metrics::is_relay_data_packet_type(hdr.packet_type)
+                && matches!(
+                    self.context.direct_mode(dest),
+                    crate::config::direct::DirectMode::Only(_)
+                )
+        })
+    }
+
+    /// Never treat the destination's own live-but-ineligible socket as a relay.
+    /// The sender and the final next-hop handoff independently check the route
+    /// because session negotiation can queue a packet across a route update.
+    pub(crate) async fn real_relay(&self, dest: PeerId, policy: NextHopPolicy) -> Option<PeerId> {
+        for route in self.routes.read().await.iter() {
+            if let Some(hop) = route.get_next_hop_with_policy(dest, policy.clone()).await
+                && hop != dest
+                && hop != self.my_peer_id
+                && !route
+                    .get_peer_info(hop)
+                    .await
+                    .and_then(|p| p.feature_flag)
+                    .is_some_and(|f| f.disable_relay_data)
+            {
+                return Some(hop);
+            }
+        }
+        self.context
+            .pair_policies()?
+            .get(dest)
+            .alternate
+            .filter(|hop| *hop != dest && *hop != self.my_peer_id && self.has_peer(*hop))
+    }
+
     pub async fn get_gateway_peer_id(
         &self,
         dst_peer_id: PeerId,
@@ -763,7 +799,34 @@ mod tests {
 
     #[tokio::test]
     async fn empty_peer_uses_relay_before_periodic_cleanup() {
-        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        exercise_relay_selection(false).await;
+    }
+
+    #[tokio::test]
+    async fn only_faketcp_rejects_live_plain_link_and_reaches_an_actual_relay() {
+        exercise_relay_selection(true).await;
+    }
+
+    async fn exercise_relay_selection(strict: bool) {
+        struct Force;
+        impl PeerContext for Force {
+            fn network_identity(&self) -> NetworkIdentity {
+                NetworkIdentity::default()
+            }
+            fn direct_mode(&self, peer: PeerId) -> crate::config::direct::DirectMode {
+                use crate::config::direct::DirectMode;
+                if peer == 2 {
+                    DirectMode::Only("faketcp")
+                } else {
+                    DirectMode::Auto
+                }
+            }
+        }
+        let context: ArcPeerContext = if strict {
+            Arc::new(Force)
+        } else {
+            Arc::new(NoopPeerContext::default())
+        };
         let (sender, _receiver) = create_packet_recv_chan();
         let peers = Arc::new(PeerMap::new(sender.clone(), context.clone(), 1));
         let foreign = Arc::new(ForeignNetworkClient::new(context.clone(), sender, 1));
@@ -828,7 +891,7 @@ mod tests {
                     let result =
                         send_msg_internal(&peers, &foreign, &relay, None, packet, 2, p2p_only)
                             .await;
-                    if !direct && p2p_only {
+                    if (!direct || strict) && p2p_only {
                         assert!(matches!(result, Err(Error::PeerNoConnectionError(2))));
                         continue;
                     }
@@ -844,7 +907,7 @@ mod tests {
                     assert_eq!(packet.payload(), b"business data");
                     assert_eq!(
                         ingress.peer_connection().unwrap().1,
-                        remote_conns[remote_index].get_conn_id()
+                        remote_conns[if strict { 1 } else { remote_index }].get_conn_id()
                     );
                 }
             }

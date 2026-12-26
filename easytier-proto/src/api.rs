@@ -124,6 +124,7 @@ pub mod instance {
                 stats: value.stats.map(Into::into),
                 fec: value.fec.map(Into::into),
                 loss_rate: value.loss_rate,
+                has_loss_samples: value.has_loss_samples,
                 is_client: value.is_client,
                 network_name: value.network_name,
                 is_closed: value.is_closed,

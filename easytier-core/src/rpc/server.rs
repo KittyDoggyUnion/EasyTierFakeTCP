@@ -230,7 +230,14 @@ impl Server {
             packet.body
         };
         let rpc_request = RpcRequest::decode(Bytes::from(body))?;
-        dispatch_request(reg.as_ref(), descriptor, rpc_request, tunnel_info).await
+        dispatch_request(
+            reg.as_ref(),
+            descriptor,
+            rpc_request,
+            tunnel_info,
+            Some(packet.from_peer),
+        )
+        .await
     }
 
     async fn handle_rpc(

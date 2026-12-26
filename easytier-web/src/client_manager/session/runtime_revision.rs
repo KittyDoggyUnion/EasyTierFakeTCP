@@ -1065,7 +1065,40 @@ async fn reconcile_desired_runtime_configs(
 
 // Only project the runtime copy. The stored Web config retains comments for
 // the editor and for the first reconcile after a core upgrade.
+#[cfg(test)]
+#[test]
+fn legacy_cores_receive_no_direct_rules_but_saved_config_survives() {
+    let desired = NetworkConfig {
+        enable_enhanced_udp_punch: Some(false),
+        direct_rules: Some(easytier::proto::common::DirectRules {
+            member_id: None,
+            rules: vec![easytier::proto::common::DirectRule {
+                target: uuid::Uuid::new_v4().to_string(),
+                mode: "only_udp".into(),
+            }],
+        }),
+        ..Default::default()
+    };
+    let mut heartbeat = HeartbeatRequest::default();
+    for capability in [None, Some(false), Some(true)] {
+        heartbeat.support_direct_rules_patch = capability;
+        let projected = config_for_core(desired.clone(), &heartbeat);
+        assert_eq!(projected.direct_rules.is_some(), capability == Some(true));
+        assert_eq!(
+            projected.enable_enhanced_udp_punch,
+            capability.filter(|v| *v).map(|_| false)
+        );
+        assert_eq!(desired.enable_enhanced_udp_punch, Some(false));
+        assert!(desired.direct_rules.is_some());
+    }
+}
+
 fn config_for_core(mut config: NetworkConfig, heartbeat: &HeartbeatRequest) -> NetworkConfig {
+    if heartbeat.support_direct_rules_patch != Some(true) {
+        // Keep intent in storage. Older runtimes must not restart for this.
+        config.direct_rules = None;
+        config.enable_enhanced_udp_punch = None;
+    }
     if !heartbeat.support_port_forward_comments {
         for forward in &mut config.port_forwards {
             forward.comment = None;

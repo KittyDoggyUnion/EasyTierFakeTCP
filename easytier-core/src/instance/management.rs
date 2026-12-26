@@ -97,6 +97,108 @@ where
         self.peer_manager.list_peer_snapshots().await
     }
 
+    pub(crate) fn active_p2p_config(&self) -> (Option<crate::proto::common::DirectRules>, bool) {
+        let config = self.runtime_config.snapshot();
+        (
+            config.peer.direct_rules.clone(),
+            config.peer.flags.enable_enhanced_udp_punch,
+        )
+    }
+
+    pub(crate) async fn punch_diagnostics(
+        &self,
+        ids: &[crate::config::PeerId],
+    ) -> Vec<crate::proto::common::PunchDiagnostic> {
+        use crate::{
+            config::direct::DirectMode, connectivity::hole_punch::diagnostics::Reason,
+            peers::route::NextHopPolicy, proto::common::PunchDiagnostic,
+        };
+        let manager = &self.peer_manager;
+        let flags = manager.p2p_policy_flags();
+        let p2p_only = self.runtime_config.snapshot().peer.flags.p2p_only;
+        let book = &manager.punch_book;
+        // Project local capabilities and current route availability onto a
+        // read-only snapshot. Management polling must never drive scheduling.
+        let mut records = book
+            .snapshot(ids)
+            .into_iter()
+            .map(|r| ((r.peer_id, r.protocol.clone()), r))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for &id in ids {
+            let choice = manager.pair_policies().get(id);
+            let conflict = book.conflicts_with(id, choice.mode);
+            let unavailable = matches!(choice.mode, DirectMode::Only(_))
+                && !manager.has_requested_direct_conn(id)
+                && (p2p_only
+                    || manager
+                        .get_peer_map()
+                        .real_relay(id, NextHopPolicy::LeastHop)
+                        .await
+                        .is_none());
+            for (name, disabled, available) in [
+                (
+                    "udp",
+                    flags.disable_udp_hole_punching,
+                    self.udp_hole_punch.is_some(),
+                ),
+                (
+                    "tcp",
+                    manager.tcp_hole_punching_disabled(),
+                    self.has_tcp_punch_transport("tcp"),
+                ),
+                (
+                    "faketcp",
+                    flags.disable_faketcp_hole_punching,
+                    self.has_tcp_punch_transport("faketcp"),
+                ),
+            ] {
+                let target = choice.mode.target() == Some(name);
+                let reason = if choice.ambiguous {
+                    Some(Reason::Unmatched)
+                } else if target && conflict {
+                    Some(Reason::Conflict)
+                } else if disabled {
+                    Some(Reason::Disabled)
+                } else if !available {
+                    Some(Reason::Unsupported)
+                } else if !choice.mode.permits(Some(name)) {
+                    Some(Reason::Excluded)
+                } else {
+                    None
+                };
+                let Some(reason) = reason else {
+                    if unavailable && target {
+                        records
+                            .entry((id, name.to_string()))
+                            .or_insert_with(|| PunchDiagnostic {
+                                peer_id: id,
+                                protocol: name.into(),
+                                ..Default::default()
+                            })
+                            .path_unavailable = true;
+                    }
+                    continue;
+                };
+                let row =
+                    records
+                        .entry((id, name.to_string()))
+                        .or_insert_with(|| PunchDiagnostic {
+                            peer_id: id,
+                            protocol: name.into(),
+                            ..Default::default()
+                        });
+                let decision: &'static str = reason.into();
+                if row.decision != decision {
+                    row.decision = decision.to_string();
+                    // This status is derived now. It is not a timed scheduler event.
+                    row.observed_at = 0;
+                }
+                row.path_unavailable = target && unavailable;
+            }
+        }
+        records.into_values().collect()
+    }
+
     pub async fn node_snapshot(&self) -> crate::peers::peer_manager::NodeSnapshot {
         let mut snapshot = self
             .peer_manager

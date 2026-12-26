@@ -88,6 +88,8 @@ export interface CentralNetworkDetail extends CentralNetworkSummary {
 }
 
 export interface CentralNetworkMember {
+    direct_rules_applied?: boolean | null;
+    enhanced_udp_punch_enabled?: boolean | null;
     member_id: string;
     device_id: string;
     hostname: string | null;
@@ -114,6 +116,8 @@ export interface GatewayInfo {
 }
 
 export interface NodeRouteInfo {
+    stun_info?: NetworkTypes.StunInfo;
+    inst_id?: string;
     peer_id: number;
     hostname: string;
     ipv4_addr?: { address?: { addr?: number }, network_length?: number } | null;
@@ -125,6 +129,7 @@ export interface NodeRouteInfo {
 }
 
 export interface NodePeerConn {
+    has_loss_samples?: boolean;
     conn_id: string;
     tunnel?: { tunnel_type?: string, local_addr?: any, remote_addr?: any } | null;
     stats?: { latency_us?: number, rx_bytes?: number, tx_bytes?: number } | null;
@@ -132,7 +137,15 @@ export interface NodePeerConn {
     is_closed?: boolean;
 }
 
+export interface PeerSnapshot {
+    peer_infos?: NodePeerInfo[];
+    local_stun?: NetworkTypes.StunInfo;
+    punch_diagnostics?: NetworkTypes.PunchDiagnostic[];
+    sampled_at_ms?: number | string;
+}
+
 export interface NodePeerInfo {
+    default_conn_id?: NetworkTypes.CommonUuid | string;
     peer_id: number;
     conns: NodePeerConn[];
 }
@@ -416,13 +429,13 @@ export class ApiClient {
         return response.routes ?? [];
     }
 
-    public async get_node_peers(machine_id: string, inst_id: string): Promise<NodePeerInfo[]> {
-        const response = await this.client.post<any, { peer_infos?: NodePeerInfo[] }>(`/machines/${machine_id}/proxy-rpc`, {
+    public async get_node_peers(machine_id: string, inst_id: string): Promise<PeerSnapshot> {
+        const response = await this.client.post<any, PeerSnapshot>(`/machines/${machine_id}/proxy-rpc`, {
             service_name: 'api.instance.PeerManageRpcService',
             method_name: 'list_peer',
             payload: { instance: { id: Utils.StrToUuid(inst_id) } },
         });
-        return response.peer_infos ?? [];
+        return response;
     }
 
     public async get_node_acl_stats(machine_id: string, inst_id: string): Promise<NodeAclRuleStat[]> {
@@ -438,8 +451,8 @@ export class ApiClient {
         return await this.client.get(`/networks/${network_id}/members/${device_id}/config`);
     }
 
-    public async set_member_config(network_id: string, device_id: string, config: object): Promise<CentralNetworkMember> {
-        return await this.client.put(`/networks/${network_id}/members/${device_id}/config`, { config });
+    public async set_member_config(network_id: string, device_id: string, config: object, edited_direct_targets?: string[]): Promise<CentralNetworkMember> {
+        return await this.client.put(`/networks/${network_id}/members/${device_id}/config`, { config, edited_direct_targets });
     }
 
     public async clear_member_config(network_id: string, device_id: string): Promise<undefined> {

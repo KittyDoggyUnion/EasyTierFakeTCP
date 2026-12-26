@@ -19,6 +19,7 @@ message Flags {
   bool disable_p2p = 11 [(easytier.flag) = { default: "false" }];
   bool relay_all_peer_rpc = 12 [(easytier.flag) = { default: "false" }];
   bool disable_udp_hole_punching = 13 [(easytier.flag) = { default: "false" }];
+  bool enable_enhanced_udp_punch = 49 [(easytier.flag) = { default: "true" }];
   // string ipv6_listener = 14; [deprecated = true]; use -l udp://[::]:12345
   // instead
   bool multi_thread = 15 [(easytier.flag) = { default: "true" }];
@@ -243,6 +244,34 @@ message TunnelInfo {
   common.Url resolved_remote_addr = 4;
 }
 
+// Local management only. No transport addresses or RPC error text.
+message PunchDiagnostic {
+  uint32 peer_id = 1;
+  string protocol = 2;
+  string decision = 3;
+  string outcome = 4;
+  int64 observed_at = 5;
+  int64 attempt_at = 6;
+  string role = 7;
+  int64 retry_at = 8;
+  bool path_unavailable = 9;
+}
+
+// Routes still carry just the two NAT types.
+message NatProbe {
+  enum State {
+    Pending = 0;
+    Success = 1;
+    Unknown = 2;
+    Failed = 3;
+    Timeout = 4;
+  }
+  State state = 1;
+  int64 observed_at = 2;
+  int64 last_success_at = 3;
+  NatType last_success_type = 4;
+}
+
 message StunInfo {
   NatType udp_nat_type = 1;
   NatType tcp_nat_type = 2;
@@ -250,6 +279,19 @@ message StunInfo {
   repeated string public_ip = 4;
   uint32 min_port = 5;
   uint32 max_port = 6;
+  NatProbe udp_probe = 7;
+  NatProbe tcp_probe = 8;
+}
+
+// Local per-network preferences, separate from the authenticated identity.
+// Absence in a patch means preserve. A present empty rule list clears overrides.
+message DirectRule {
+  string target = 1;
+  string mode = 2;
+}
+message DirectRules {
+  optional string member_id = 1;
+  repeated DirectRule rules = 2;
 }
 
 message PeerFeatureFlag {
@@ -266,6 +308,10 @@ message PeerFeatureFlag {
   bool ipv6_public_addr_provider = 11;
   optional uint32 overlay_owner_peer_id = 14;
   bool disable_relay_data = 13;
+  // Network-scoped lookup only. Never use for authentication or ACLs.
+  UUID direct_member = 15;
+  bool support_direct_rules = 16;
+  bool persistent_direct_identity = 17;
 }
 
 enum SocketType {

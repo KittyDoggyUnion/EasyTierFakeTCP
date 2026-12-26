@@ -136,7 +136,12 @@ impl RelayRouteTransport for PeerMapRelayRouteTransport {
         policy: NextHopPolicy,
         authorization: Option<&RelayPeerAuthorization<'_>>,
     ) -> Result<(), Error> {
-        let Some(next_hop) = self.peer_map.get_gateway_peer_id(dst_peer_id, policy).await else {
+        let gateway = if self.peer_map.requires_real_relay(&msg, dst_peer_id) {
+            self.peer_map.real_relay(dst_peer_id, policy).await
+        } else {
+            self.peer_map.get_gateway_peer_id(dst_peer_id, policy).await
+        };
+        let Some(next_hop) = gateway else {
             return Err(Error::RouteError(Some(format!(
                 "next hop not found in route for peer {dst_peer_id:?}"
             ))));

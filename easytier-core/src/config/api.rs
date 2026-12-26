@@ -13,6 +13,7 @@ pub fn network_config_from_toml(config: &TomlConfig) -> NetworkConfig {
     let default_config = TomlConfig::default();
     let mut result = NetworkConfig {
         dns: config.get_dns(),
+        direct_rules: config.get_direct_rules(),
         instance_id: Some(config.get_id().to_string()),
         dhcp: Some(config.get_dhcp()),
         dhcp_ipv4_cidr: config.get_dhcp_config().cidr().map(|cidr| cidr.to_string()),

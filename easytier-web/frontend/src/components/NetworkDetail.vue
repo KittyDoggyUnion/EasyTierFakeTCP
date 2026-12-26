@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { Button, Column, ConfirmDialog, DataTable, Dialog, Drawer, InputSwitch, InputText, Message, ProgressSpinner, ScrollPanel, Select, SelectButton, Skeleton, Tab, TabList, TabPanel, TabPanels, Tabs, Tag, useConfirm, useToast } from 'primevue';
 import { useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { Config, NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
+import { Config, NatStatus, PeerDetails, StatusDisplay, NetworkTypes, UrlListInput, Utils } from 'easytier-frontend-lib';
 import AclPolicyTab from './AclPolicyTab.vue';
 import ApiClient, { type CentralNetworkDetail, type CentralNetworkMember, type NetworkCredential, type NodeAclRuleStat, type NodePeerInfo, type NodeRouteInfo, type TemporaryPeer } from '../modules/api';
 import { normalizeVirtualSubnet } from '../modules/virtual-subnet';
@@ -405,8 +405,20 @@ const editTab = ref<'basic' | 'advanced'>('basic');
 const configSaving = ref(false);
 const configLoaded = ref(false);
 const configMember = ref<CentralNetworkMember | null>(null);
+const pairTarget = (m: CentralNetworkMember): NetworkTypes.DirectTarget => ({
+    target: m.member_id,
+    name: m.hostname_override || m.alias || m.hostname || m.member_id,
+    online: m.online,
+    applied: m.direct_rules_applied,
+});
+const pairTargets = computed(() => (members.value ?? [])
+    .filter(m => m.member_id && m.member_id !== configMember.value?.member_id).map(pairTarget));
 const configForm = ref<NetworkTypes.NetworkConfig>(NetworkTypes.DEFAULT_NETWORK_CONFIG());
-const configBaseline = ref<{ network_name: string; network_secret: string }>({ network_name: '', network_secret: '' });
+const pairModes = (config: NetworkTypes.NetworkConfig) =>
+    new Map((config.direct_rules?.rules ?? []).map(rule => [rule.target, rule.mode]));
+const configBaseline = ref({
+    network_name: '', network_secret: '', pairs: new Map<string, string>(), enhanced: undefined as boolean | undefined,
+});
 let configRequest = 0;
 
 watch(editMemberVisible, (visible) => {
@@ -424,6 +436,8 @@ const loadMemberConfigForm = async (member: CentralNetworkMember) => {
         configBaseline.value = {
             network_name: String(configForm.value.network_name ?? ''),
             network_secret: String(configForm.value.network_secret ?? ''),
+            pairs: pairModes(configForm.value),
+            enhanced: configForm.value.enable_enhanced_udp_punch,
         };
         configLoaded.value = true;
     } catch (e: any) {
@@ -442,7 +456,14 @@ const saveMemberConfig = async () => {
     }
     configSaving.value = true;
     try {
-        await api?.set_member_config(networkId.value, configMember.value.device_id, NetworkTypes.toBackendNetworkConfig(form));
+        const payload = NetworkTypes.toBackendNetworkConfig(form);
+        // A different member may have edited the same pair while this dialog was open.
+        const before = configBaseline.value.pairs;
+        const after = pairModes(form);
+        const edited = [...new Set([...before.keys(), ...after.keys()])].filter(id => before.get(id) !== after.get(id));
+        if (!edited.length) delete payload.direct_rules;
+        if (form.enable_enhanced_udp_punch === configBaseline.value.enhanced) delete payload.enable_enhanced_udp_punch;
+        await api?.set_member_config(networkId.value, configMember.value.device_id, payload, edited.length ? edited : undefined);
         editMemberVisible.value = false;
         await loadAll();
         toast.add({ severity: 'success', summary: t('web.network_detail.advanced_config'), detail: t('web.device_management.config_saved'), life: 2000 });
@@ -542,6 +563,18 @@ const downloadNodeConfig = () => {
 };
 
 const nodeDetailMember = ref<CentralNetworkMember | null>(null);
+const nodePunch = ref<NetworkTypes.PunchDiagnostic[]>();
+const expandedLinks = ref<Record<string, boolean>>({});
+const linkIndex = computed(() => new Map((nodePeers.value ?? []).map(p => [p.peer_id, p])));
+const sampleLinks = StatusDisplay.connectionSamples();
+const linkDeltas = ref<ReturnType<typeof sampleLinks>>(new Map());
+function toggleNodeLinks(key: string) {
+    if (expandedLinks.value[key]) delete expandedLinks.value[key];
+    else expandedLinks.value[key] = true;
+}
+const localStun = ref<NetworkTypes.StunInfo>();
+let snapshotRequest = 0;
+let pendingSnapshot: number | undefined;
 const nodeRoutes = ref<NodeRouteInfo[] | undefined>(undefined);
 const nodePeers = ref<NodePeerInfo[] | undefined>(undefined);
 const nodeAclStats = ref<NodeAclRuleStat[] | undefined>(undefined);
@@ -555,7 +588,10 @@ const ipv4ToString = (addr?: { address?: { addr?: number } } | null) => {
 };
 
 const loadNodeDetail = async () => {
-    if (!nodeDetailMember.value) return;
+    if (!nodeDetailMember.value || pendingSnapshot === snapshotRequest) return;
+    // A slow reply must still be usable when the five-second poll fires.
+    const request = ++snapshotRequest;
+    pendingSnapshot = request;
     const machine_id = nodeDetailMember.value.device_id;
     const inst_id = networkId.value;
     nodeDetailError.value = undefined;
@@ -564,8 +600,18 @@ const loadNodeDetail = async () => {
         api?.get_node_peers(machine_id, inst_id),
         api?.get_node_acl_stats(machine_id, inst_id),
     ]);
-    if (results[0].status === 'fulfilled') nodeRoutes.value = results[0].value ?? [];
-    if (results[1].status === 'fulfilled') nodePeers.value = results[1].value ?? [];
+    if (pendingSnapshot === request) pendingSnapshot = undefined;
+    if (request !== snapshotRequest || inst_id !== networkId.value
+        || machine_id !== nodeDetailMember.value?.device_id || !nodeDetailVisible.value) return;
+    nodeRoutes.value = results[0].status === 'fulfilled' ? results[0].value ?? [] : undefined;
+    const snapshot = results[1].status === 'fulfilled' ? results[1].value : undefined;
+    nodePeers.value = snapshot ? snapshot.peer_infos ?? [] : undefined;
+    localStun.value = snapshot?.local_stun;
+    nodePunch.value = snapshot?.punch_diagnostics;
+    linkDeltas.value = sampleLinks(machine_id + '/' + inst_id, nodePeers.value ?? [],
+        StatusDisplay.numericValue(snapshot?.sampled_at_ms) ?? performance.now());
+    const live = new Set(nodePeerRows.value.map(row => row.key));
+    for (const key of Object.keys(expandedLinks.value)) if (!live.has(key)) delete expandedLinks.value[key];
     if (results[2].status === 'fulfilled') nodeAclStats.value = results[2].value ?? [];
     nodeDetailError.value = results.find(r => r.status === 'rejected')
         ? String((results.find(r => r.status === 'rejected') as PromiseRejectedResult)?.reason?.response?.data?.message
@@ -575,7 +621,12 @@ const loadNodeDetail = async () => {
 
 let nodeDetailTimer: number | undefined;
 const openNodeDetail = (member: CentralNetworkMember) => {
+    ++snapshotRequest;
     nodeDetailMember.value = member;
+    localStun.value = undefined;
+    nodePunch.value = undefined;
+    expandedLinks.value = {};
+    linkDeltas.value = sampleLinks('', [], 0);
     nodeRoutes.value = undefined;
     nodePeers.value = undefined;
     nodeAclStats.value = undefined;
@@ -587,6 +638,7 @@ const openNodeDetail = (member: CentralNetworkMember) => {
     nodeDetailTimer = window.setInterval(loadNodeDetail, 5_000);
 };
 const closeNodeDetail = () => {
+    ++snapshotRequest;
     window.clearInterval(nodeDetailTimer);
     nodeDetailTimer = undefined;
     nodeDetailVisible.value = false;
@@ -602,7 +654,7 @@ const latencyLabel = (latencyMs: number | undefined) =>
 const nodePeerRows = computed(() => {
     const connsByPeer = new Map<number, NodePeerInfo>();
     (nodePeers.value ?? []).forEach(peer => connsByPeer.set(peer.peer_id, peer));
-    const rows = new Map<number, { key: string; peer_id: number; hostname: string; ipv4: string; cost: number; protocols: string[]; latencyMs?: number }>();
+    const rows = new Map<number, { key: string; peer_id: number; hostname: string; ipv4: string; cost: number; protocols: string[]; latencyMs?: number; stun?: NetworkTypes.StunInfo }>();
     (nodeRoutes.value ?? []).forEach(route => {
         const addr = route.ipv4_addr;
         const ip = ipv4ToString(addr);
@@ -614,15 +666,13 @@ const nodePeerRows = computed(() => {
             cost: route.cost,
             protocols: [],
             latencyMs: route.path_latency,
+            stun: route.stun_info,
         });
     });
     connsByPeer.forEach((peer, peer_id) => {
         const conns = peer.conns ?? [];
         const protocols = [...new Set(conns.map(conn => conn.tunnel?.tunnel_type).filter((v): v is string => !!v))];
-        const bestLatency = conns
-            .map(conn => conn.stats?.latency_us ? conn.stats.latency_us / 1000 : undefined)
-            .filter((v): v is number => v != null)
-            .sort((a, b) => a - b)[0];
+        const selectedLatency = StatusDisplay.rttMs(StatusDisplay.summaryConnection(peer));
         const row = rows.get(peer_id) ?? {
             key: String(peer_id),
             peer_id,
@@ -633,9 +683,7 @@ const nodePeerRows = computed(() => {
             latencyMs: undefined,
         };
         row.protocols = protocols;
-        if (bestLatency != null && (row.latencyMs == null || bestLatency < row.latencyMs)) {
-            row.latencyMs = bestLatency;
-        }
+        if (row.cost === 1 && conns.length) row.latencyMs = selectedLatency;
         rows.set(peer_id, row);
     });
     return [...rows.values()].sort((a, b) => a.hostname.localeCompare(b.hostname));
@@ -1321,6 +1369,8 @@ const switchTab = async (tab: string) => {
                     <TabPanel value="advanced">
                         <div v-if="!configLoaded" class="flex justify-center py-6"><ProgressSpinner /></div>
                         <Config v-else v-model:cur-network="configForm" :config-invalid="false" :hide-secure-mode="true"
+                            :direct-targets="pairTargets" :managed-target="configMember ? pairTarget(configMember) : undefined"
+                            :enhanced-udp-applied="configMember?.enhanced_udp_punch_enabled"
                             :edit-vpn-portal-clients="true" />
                     </TabPanel>
                 </TabPanels>
@@ -1412,6 +1462,7 @@ const switchTab = async (tab: string) => {
                 </div>
             </template>
             <div class="node-drawer-main">
+            <NatStatus v-if="localStun" local :info="localStun" />
             <Message v-if="nodeDetailError" severity="warn" :closable="false">{{ nodeDetailError }}</Message>
             <section class="node-drawer-summary" :aria-label="t('web.network_detail.node_overview')">
                 <div class="node-drawer-metric node-drawer-metric-state">
@@ -1451,10 +1502,17 @@ const switchTab = async (tab: string) => {
                                 <span><strong>{{ t('web.network_detail.node_no_peers') }}</strong> · {{ t('web.network_detail.node_no_peers_hint') }}</span>
                             </div>
                             <template v-else>
-                            <DataTable :value="nodePeerRows" dataKey="key" size="small" class="console-table node-drawer-desktop-peers" scrollable
+                            <DataTable :value="nodePeerRows" dataKey="key" :expandedRows="expandedLinks"
+                                @row-click="toggleNodeLinks($event.data.key)" size="small" class="console-table node-drawer-desktop-peers" scrollable
                                 :paginator="nodePeerRows.length > 15" :rows="15" tableStyle="min-width: 40rem">
                             <Column field="hostname" :header="t('web.device.hostname')">
-                                <template #body="{ data }">{{ data.hostname || `#${data.peer_id}` }}</template>
+                                <template #body="{ data }">
+                                    <button type="button" class="node-link-toggle" :aria-expanded="!!expandedLinks[data.key]"
+                                        @click.stop="toggleNodeLinks(data.key)">
+                                        <i :class="expandedLinks[data.key] ? 'pi pi-chevron-down' : 'pi pi-chevron-right'" />
+                                        {{ data.hostname || `#${data.peer_id}` }}
+                                    </button>
+                                </template>
                             </Column>
                             <Column field="ipv4" :header="t('virtual_ipv4')">
                                 <template #body="{ data }">
@@ -1467,21 +1525,35 @@ const switchTab = async (tab: string) => {
                             <Column :header="t('web.network_detail.conn_type')"><template #body="{ data }">
                                 <span class="font-mono text-xs">{{ data.protocols.join(' / ') || '—' }}</span>
                             </template></Column>
+                            <Column :header="t('nat_type')"><template #body="{ data }">
+                                <NatStatus :info="data.stun" />
+                            </template></Column>
                             <Column :header="t('web.network_detail.path_latency')"><template #body="{ data }">
                                 {{ latencyLabel(data.latencyMs) }}
                             </template></Column>
+                            <template #expansion="{ data }">
+                                <PeerDetails :peer-id="data.peer_id" :links="linkIndex.get(data.peer_id)"
+                                    :diagnostics="nodePunch" :deltas="linkDeltas" />
+                            </template>
                             </DataTable>
                             <div class="node-drawer-mobile-peers">
                                 <div v-for="peer in nodePeerRows" :key="peer.key" class="node-drawer-mobile-peer">
                                     <div class="node-drawer-mobile-peer-heading">
-                                        <strong>{{ peer.hostname || `#${peer.peer_id}` }}</strong>
+                                        <button type="button" class="node-link-toggle" :aria-expanded="!!expandedLinks[peer.key]"
+                                            @click="toggleNodeLinks(peer.key)">
+                                            <i :class="expandedLinks[peer.key] ? 'pi pi-chevron-down' : 'pi pi-chevron-right'" />
+                                            <strong>{{ peer.hostname || `#${peer.peer_id}` }}</strong>
+                                        </button>
                                         <span class="mono-value">{{ peer.ipv4 || '—' }}</span>
                                     </div>
+                                    <NatStatus :info="peer.stun" />
                                     <div class="node-drawer-mobile-peer-path">
                                         <span>{{ routeCostLabel(peer.cost) }}</span>
                                         <span>{{ peer.protocols.join(' / ') || '—' }}</span>
                                         <span>{{ latencyLabel(peer.latencyMs) }}</span>
                                     </div>
+                                    <PeerDetails v-if="expandedLinks[peer.key]" :peer-id="peer.peer_id" :links="linkIndex.get(peer.peer_id)"
+                                        :diagnostics="nodePunch" :deltas="linkDeltas" />
                                 </div>
                             </div>
                             </template>
@@ -1522,8 +1594,8 @@ const switchTab = async (tab: string) => {
                             <Column :header="t('web.network_detail.path_latency')"><template #body="{ data }">
                                 {{ data.conn.stats ? latencyLabel(data.conn.stats.latency_us ? data.conn.stats.latency_us / 1000 : undefined) : '—' }}
                             </template></Column>
-                            <Column :header="t('web.network_detail.loss_rate')"><template #body="{ data }">
-                                {{ ((data.conn.loss_rate ?? 0) * 100).toFixed(1) + '%' }}
+                            <Column :header="t('status.heartbeat_loss')"><template #body="{ data }">
+                                {{ StatusDisplay.heartbeatLoss(data.conn) || '—' }}
                             </template></Column>
                             <Column :header="t('web.network_detail.traffic')"><template #body="{ data }">
                                 <span class="font-mono text-xs">↓{{ ((data.conn.stats?.rx_bytes ?? 0) / 1024).toFixed(0) }}K ↑{{ ((data.conn.stats?.tx_bytes ?? 0) / 1024).toFixed(0) }}K</span>
@@ -1589,6 +1661,7 @@ const switchTab = async (tab: string) => {
 </template>
 
 <style scoped>
+.node-link-toggle { display:inline-flex; gap:.4rem; align-items:center; cursor:pointer; background:none; color:inherit; text-align:left; overflow-wrap:anywhere; }
 .member-card-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));

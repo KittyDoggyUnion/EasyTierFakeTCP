@@ -4,6 +4,7 @@ pub(crate) mod attached;
 pub(crate) mod conn;
 pub mod context;
 pub mod credential_manager;
+pub(crate) mod direct_policy;
 pub mod error;
 pub mod foreign_network;
 pub mod overlay;

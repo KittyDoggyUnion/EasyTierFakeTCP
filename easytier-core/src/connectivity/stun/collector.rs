@@ -20,7 +20,7 @@ use crate::{
         DEFAULT_TCP_STUN_SERVERS, DEFAULT_TCP_V6_STUN_SERVERS, DEFAULT_UDP_STUN_SERVERS,
         DEFAULT_UDP_V6_STUN_SERVERS, default_stun_servers,
     },
-    proto::common::{NatType, StunInfo},
+    proto::common::{NatProbe, NatType, StunInfo},
     socket::{
         IpVersion, SocketContext,
         udp::{VirtualUdpSocket, VirtualUdpSocketFactory},
@@ -58,6 +58,11 @@ impl Default for StunServerConfig {
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
 
+    /// Responding UDP STUN destinations, with priority for distinct IPv4 egresses.
+    fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
     async fn get_udp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
 
     async fn get_tcp_port_mapping(&self, local_port: u16) -> anyhow::Result<SocketAddr>;
@@ -74,6 +79,38 @@ where
     async fn get_udp_port_mapping_with_socket(&self, socket: Arc<S>) -> anyhow::Result<SocketAddr>;
 }
 
+// Keep the result used by the scheduler and its display metadata under one
+// lock. A failed request preserves the result, whereas a completed Unknown
+// still replaces it, as before. Only the display retains a known classification.
+#[derive(Clone, Default)]
+struct ProbeSample {
+    result: Option<StunNatTypeDetectResult>,
+    status: NatProbe,
+}
+
+impl ProbeSample {
+    fn record(&mut self, result: anyhow::Result<StunNatTypeDetectResult>, now: i64) {
+        use crate::proto::common::nat_probe::State;
+        self.status.observed_at = now;
+        let state = match result {
+            Ok(value) => {
+                let kind = value.nat_type();
+                self.result = Some(value);
+                if kind == NatType::Unknown {
+                    State::Unknown
+                } else {
+                    self.status.last_success_at = now;
+                    self.status.last_success_type = kind as i32;
+                    State::Success
+                }
+            }
+            Err(error) if super::client::is_probe_timeout(&error) => State::Timeout,
+            Err(_) => State::Failed,
+        };
+        self.status.state = state as i32;
+    }
+}
+
 pub struct StunInfoCollector<R, D: ?Sized>
 where
     R: StunSocketRuntime,
@@ -87,8 +124,8 @@ where
     tcp_stun_servers: Arc<RwLock<Vec<String>>>,
     stun_servers_v6: Arc<RwLock<Vec<String>>>,
     tcp_stun_servers_v6: Vec<String>,
-    udp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
-    tcp_nat_test_result: Arc<RwLock<Option<StunNatTypeDetectResult>>>,
+    udp_nat_test_result: Arc<RwLock<ProbeSample>>,
+    tcp_nat_test_result: Arc<RwLock<ProbeSample>>,
     public_ipv6: Arc<RwLock<Option<Ipv6Addr>>>,
     nat_test_result_time: Arc<RwLock<i64>>,
     redetect_notify: Arc<tokio::sync::Notify>,
@@ -159,8 +196,8 @@ where
             tcp_stun_servers: Arc::new(RwLock::new(servers.tcp_servers)),
             stun_servers_v6: Arc::new(RwLock::new(servers.udp_v6_servers)),
             tcp_stun_servers_v6: servers.tcp_v6_servers,
-            udp_nat_test_result: Arc::new(RwLock::new(None)),
-            tcp_nat_test_result: Arc::new(RwLock::new(None)),
+            udp_nat_test_result: Arc::default(),
+            tcp_nat_test_result: Arc::default(),
             public_ipv6: Arc::new(RwLock::new(None)),
             nat_test_result_time: Arc::new(RwLock::new(unix_timestamp())),
             redetect_notify: Arc::new(tokio::sync::Notify::new()),
@@ -323,16 +360,17 @@ where
                 }
 
                 let mut sleep_sec = 10;
-                if let Ok(result) = result {
-                    *nat_test_time.write().unwrap() = unix_timestamp();
-                    let completed_extra_test = result.extra_bind_test.is_some();
-                    *udp_nat_test_result.write().unwrap() = Some(result);
+                let now = unix_timestamp();
+                if let Ok(sample) = &result {
+                    *nat_test_time.write().unwrap() = now;
+                    let completed_extra_test = sample.extra_bind_test.is_some();
                     if nat_type != NatType::Unknown
                         && (nat_type != NatType::Symmetric || completed_extra_test)
                     {
                         sleep_sec = 600;
                     }
                 }
+                udp_nat_test_result.write().unwrap().record(result, now);
 
                 tokio::select! {
                     _ = redetect_notify.notified() => {}
@@ -362,14 +400,15 @@ where
                 tracing::debug!(?result, "finish tcp nat type detect");
 
                 let mut sleep_sec = 10;
-                if let Ok(result) = result {
-                    *nat_test_time.write().unwrap() = unix_timestamp();
-                    let nat_type = result.nat_type();
-                    *tcp_nat_test_result.write().unwrap() = Some(result);
+                let now = unix_timestamp();
+                if let Ok(sample) = &result {
+                    *nat_test_time.write().unwrap() = now;
+                    let nat_type = sample.nat_type();
                     if nat_type != NatType::Unknown {
                         sleep_sec = 600;
                     }
                 }
+                tcp_nat_test_result.write().unwrap().record(result, now);
 
                 tokio::select! {
                     _ = redetect_notify.notified() => {}
@@ -423,19 +462,74 @@ where
     }
 }
 
+// STUN responders sharing an egress can still map into disjoint port
+// pools. Pick one responder per egress first, then use the remaining slots
+// for distinct mappings. The same responses in another order give the same
+// sample plan. Keep the existing four-server ceiling.
+fn prediction_destinations(
+    observations: impl IntoIterator<Item = (SocketAddr, std::net::SocketAddrV4)>,
+) -> Vec<SocketAddr> {
+    const MAX_SERVERS: usize = 4;
+    let ordered: BTreeSet<_> = observations.into_iter().collect();
+    let mut hosts = BTreeSet::new();
+    let mut mappings = BTreeSet::new();
+    let mut egresses = BTreeSet::new();
+    let mut first = Vec::new();
+    let mut secondary = Vec::new();
+    for (server, mapped) in ordered {
+        if !hosts.insert(server) || !mappings.insert(mapped) {
+            continue;
+        }
+        if egresses.insert(*mapped.ip()) {
+            first.push(server);
+        } else {
+            secondary.push(server);
+        }
+    }
+    first
+        .into_iter()
+        .chain(secondary)
+        .take(MAX_SERVERS)
+        .collect()
+}
+
 #[async_trait]
 impl<R, D> StunInfoProvider for StunInfoCollector<R, D>
 where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
+        let guard = self.udp_nat_test_result.read().unwrap();
+        let Some(result) = guard.result.as_ref() else {
+            return Vec::new();
+        };
+        prediction_destinations(result.stun_resps.iter().filter_map(|response| {
+            let SocketAddr::V4(mapped) = response.mapped_socket_addr? else {
+                return None;
+            };
+            (response.recv_from_addr == response.stun_server_addr)
+                .then_some((response.stun_server_addr, mapped))
+        }))
+    }
+
     fn get_stun_info(&self) -> StunInfo {
         self.start_stun_routine();
-        let udp_result = self.udp_nat_test_result.read().unwrap().clone();
-        let tcp_result = self.tcp_nat_test_result.read().unwrap().clone();
+        let ProbeSample {
+            result: udp_result,
+            status: udp,
+        } = self.udp_nat_test_result.read().unwrap().clone();
+        let ProbeSample {
+            result: tcp_result,
+            status: tcp,
+        } = self.tcp_nat_test_result.read().unwrap().clone();
         let public_ipv6 = *self.public_ipv6.read().unwrap();
         if udp_result.is_none() && tcp_result.is_none() && public_ipv6.is_none() {
-            return StunInfo::default();
+            return StunInfo {
+                udp_probe: Some(udp),
+                tcp_probe: Some(tcp),
+                ..Default::default()
+            };
         }
 
         let mut public_ip = BTreeSet::<String>::new();
@@ -450,6 +544,8 @@ where
         }
 
         StunInfo {
+            udp_probe: Some(udp),
+            tcp_probe: Some(tcp),
             udp_nat_type: udp_result
                 .as_ref()
                 .map(|result| result.nat_type() as i32)
@@ -491,7 +587,8 @@ where
             .tcp_nat_test_result
             .read()
             .unwrap()
-            .clone()
+            .result
+            .as_ref()
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
         if servers.is_empty() {
@@ -552,7 +649,8 @@ where
             .udp_nat_test_result
             .read()
             .unwrap()
-            .clone()
+            .result
+            .as_ref()
             .map(|result| result.collect_available_stun_server())
             .unwrap_or_default();
         if servers.is_empty() {
@@ -763,6 +861,35 @@ mod tests {
     }
 
     #[test]
+    fn prediction_keeps_distinct_mapping_pools_per_ip_and_prioritizes_egress_diversity() {
+        let server = |i| SocketAddr::from(([198, 18, 0, i], 3478));
+        let mapped = |i, port| std::net::SocketAddrV4::new(Ipv4Addr::new(198, 18, 1, i), port);
+        let observed = [
+            (server(12), mapped(2, 44010)),
+            (server(11), mapped(3, 42410)),
+            (server(10), mapped(2, 41010)),
+            (server(13), mapped(2, 41010)),
+            (server(10), mapped(2, 41010)),
+        ];
+        let selected = prediction_destinations(observed);
+        assert_eq!(selected, [server(10), server(11), server(12)]);
+        assert_eq!(
+            prediction_destinations(observed.into_iter().rev()),
+            selected
+        );
+        let large = (1..12).map(|i| {
+            (
+                server(i),
+                mapped(if i == 11 { 3 } else { 2 }, 31000 + u16::from(i)),
+            )
+        });
+        assert_eq!(
+            prediction_destinations(large),
+            [server(1), server(11), server(2), server(3)]
+        );
+    }
+
+    #[test]
     fn sampled_servers_keep_first_two_and_at_most_one_extra() {
         let servers = ["a", "b", "c", "d"]
             .into_iter()
@@ -802,6 +929,42 @@ mod tests {
 
         assert_eq!(collector.udp_socket_context, udp_context);
         assert_eq!(collector.tcp_socket_context, tcp_context);
+    }
+
+    #[tokio::test]
+    async fn probe_snapshot_reports_failure_even_on_first_attempt() {
+        let collector = StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            vec!["192.0.2.1:3478".into(), "192.0.2.2:3478".into()],
+            vec!["192.0.2.3:3478".into()],
+            Vec::new(),
+        );
+        let initial = collector.get_stun_info();
+        assert_eq!(initial.tcp_probe.unwrap().observed_at, 0);
+        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = collector.get_stun_info();
+                if status.udp_probe.unwrap().observed_at > 0
+                    && status.tcp_probe.unwrap().observed_at > 0
+                {
+                    break status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        use crate::proto::common::nat_probe::State;
+        let tcp = snapshot.tcp_probe.unwrap();
+        assert_eq!(tcp.state(), State::Failed);
+        assert_eq!(tcp.last_success_at, 0);
+        let udp = snapshot.udp_probe.unwrap();
+        assert_eq!(udp.state(), State::Success);
+        assert_eq!(udp.last_success_at, udp.observed_at);
+        assert_eq!(udp.last_success_type, snapshot.udp_nat_type);
+        assert_eq!(snapshot.tcp_nat_type(), NatType::Unknown);
     }
 
     #[tokio::test]

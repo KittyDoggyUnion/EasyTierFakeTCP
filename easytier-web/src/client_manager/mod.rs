@@ -603,7 +603,9 @@ impl
             let heartbeat = session.get_heartbeat_req().await.unwrap_or_default();
             let retain_saved_dns = heartbeat.support_dns_config_patch != Some(true);
             let retain_comments = !heartbeat.support_port_forward_comments;
-            let saved = if retain_saved_dns || retain_comments || source.is_none() {
+            let retain_p2p = heartbeat.support_direct_rules_patch != Some(true);
+            let retain_saved = retain_saved_dns || retain_comments || retain_p2p;
+            let saved = if retain_saved || source.is_none() {
                 self.storage
                     .db()
                     .get_network_config(identify, &inst_id.to_string())
@@ -612,12 +614,14 @@ impl
             } else {
                 None
             };
-            if (retain_saved_dns || retain_comments)
-                && let Some(saved) = &saved
-            {
+            if retain_saved && let Some(saved) = &saved {
                 let mut saved = saved
                     .get_network_config()
                     .map_err(RemoteClientError::PersistentError)?;
+                if retain_p2p && saved.network_name == config.network_name {
+                    config.direct_rules = saved.direct_rules;
+                    config.enable_enhanced_udp_punch = saved.enable_enhanced_udp_punch;
+                }
                 if retain_saved_dns {
                     config.dns = saved.dns;
                 }
@@ -1480,6 +1484,14 @@ mod tests {
         let saved = NetworkConfig {
             instance_id: Some(instance_id.to_string()),
             hostname: Some("dns-capability-host".to_owned()),
+            enable_enhanced_udp_punch: Some(false),
+            direct_rules: Some(easytier::proto::common::DirectRules {
+                rules: vec![easytier::proto::common::DirectRule {
+                    target: uuid::Uuid::new_v4().to_string(),
+                    mode: "prefer_udp".into(),
+                }],
+                ..Default::default()
+            }),
             port_forwards: vec![PortForwardConfig {
                 proto: "tcp".into(),
                 bind_ip: "[::1]".into(),
@@ -1551,6 +1563,8 @@ mod tests {
             config.port_forwards[0].dst_ip = "fe80::2".into();
             config.port_forwards[0].comment = None;
             config.hostname = Some("observed-before-heartbeat".to_owned());
+            config.direct_rules = None;
+            config.enable_enhanced_udp_punch = None;
         }
         assert!(session.get_heartbeat_req().await.is_none());
         let editable = mgr
@@ -1558,6 +1572,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(editable.dns, saved.dns);
+        assert_eq!(editable.direct_rules, saved.direct_rules);
+        assert_eq!(editable.enable_enhanced_udp_punch, Some(false));
         assert_eq!(editable.port_forwards, saved.port_forwards);
         assert_eq!(
             editable.hostname.as_deref(),
@@ -1585,6 +1601,7 @@ mod tests {
                         support_config_source: true,
                         support_heartbeat_policy: true,
                         support_manual_routes_patch: true,
+                        support_direct_rules_patch: Some(supported),
                         support_dns_config_patch: Some(supported),
                         support_port_forward_comments: supported,
                         running_network_instances: vec![instance_id.into()],
@@ -1605,6 +1622,8 @@ mod tests {
                 config.port_forwards[0].bind_ip = "::1".into();
                 config.port_forwards[0].dst_ip = "fe80::2".into();
                 config.port_forwards[0].comment = supported.then(|| "Observed".into());
+                config.direct_rules = None;
+                config.enable_enhanced_udp_punch = supported.then_some(true);
                 config.dns = supported.then(|| easytier::proto::core_config::DnsConfigRaw {
                     domain: Some("observed.test".to_owned()),
                     ..Default::default()
@@ -1616,6 +1635,15 @@ mod tests {
                 .unwrap();
             assert_eq!(source, ConfigSource::User);
             assert_eq!(editable.hostname, saved.hostname);
+            assert_eq!(editable.enable_enhanced_udp_punch, Some(supported));
+            assert_eq!(
+                editable.direct_rules,
+                if supported {
+                    None
+                } else {
+                    saved.direct_rules.clone()
+                }
+            );
             assert_eq!(
                 editable.port_forwards[0].comment.as_deref(),
                 Some(if supported { "Observed" } else { "Admin" })

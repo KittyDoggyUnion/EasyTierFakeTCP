@@ -45,6 +45,7 @@ const BOOLEAN_CONFIG_FIELDS = [
   'disable_encryption',
   'enable_socks5',
   'disable_udp_hole_punching',
+  'enable_enhanced_udp_punch',
   'enable_magic_dns',
   'enable_private_mode',
   'enable_quic_proxy',
@@ -167,6 +168,8 @@ function allFieldFixture() {
     enable_socks5: true,
     socks5_port: 1081,
     disable_udp_hole_punching: true,
+    enable_enhanced_udp_punch: false,
+    direct_rules: { rules: [{ target: '00000000-0000-4000-8000-000000000002', mode: 'only_faketcp' }] },
     mtu: 1280,
     mapped_listeners: ['tcp://127.0.0.1:13010'],
     enable_magic_dns: true,
@@ -321,6 +324,8 @@ function assertFullFieldRoundTrip() {
   assert.equal(backend.acl.acl_v1.chains[0].rules[0].action, 'Allow')
   assert.equal(backend.port_forwards[1].proto, 'udp')
   assert.equal(backend.socket_mark, 1234)
+  assert.deepEqual(backend.direct_rules, input.direct_rules)
+  assert.equal(backend.enable_enhanced_udp_punch, false)
 }
 
 function assertLegacyVpnPortalFieldsReachBackendValidation() {

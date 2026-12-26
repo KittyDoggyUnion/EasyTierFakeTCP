@@ -232,7 +232,7 @@ where
 }
 
 #[cfg(feature = "web-client")]
-async fn persist_config_patch(
+pub(super) async fn persist_config_patch(
     storage: &dyn ConfigFileStorage,
     control: &crate::instance::manager::ConfigFileControl,
     config: &TomlConfig,
@@ -441,8 +441,9 @@ where
         _: BaseController,
         request: ListPeerRequest,
     ) -> rpc_types::error::Result<ListPeerResponse> {
-        let peer_infos = self
-            .instance(request.instance.as_ref())?
+        let instance = self.instance(request.instance.as_ref())?;
+        let observation = instance.peer_manager().stun_snapshot();
+        let peer_infos = instance
             .peer_snapshots()
             .await
             .into_iter()
@@ -457,8 +458,23 @@ where
                 conns: snapshot.conns.into_iter().map(Into::into).collect(),
             })
             .collect();
+        let peer_ids = instance
+            .route_snapshots()
+            .await
+            .into_iter()
+            .map(|route| route.peer_id)
+            .collect::<Vec<_>>();
         Ok(ListPeerResponse {
             peer_infos,
+            punch_diagnostics: instance.punch_diagnostics(&peer_ids).await,
+            sampled_at_ms: crate::connectivity::hole_punch::diagnostics::sampled_at_ms(),
+            local_stun: Some(crate::proto::common::StunInfo {
+                udp_nat_type: observation.udp_nat_type,
+                tcp_nat_type: observation.tcp_nat_type,
+                udp_probe: observation.udp_probe,
+                tcp_probe: observation.tcp_probe,
+                ..Default::default()
+            }),
             ..Default::default()
         })
     }

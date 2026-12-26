@@ -86,11 +86,16 @@ where
                     sockets: socket_map,
                     local_addr,
                 };
-                let mut buf = [0u8; super::udp_packet_len(HOLE_PUNCH_PACKET_BODY_LEN)];
+                // A candidate can still receive STUN replies from sampling.
+                let mut buf = [0u8; crate::packet::UDP_TUNNEL_HEADER_SIZE
+                    + HOLE_PUNCH_PACKET_BODY_LEN as usize
+                    + 1];
                 tracing::trace!(?local_addr, "udp socket added");
                 loop {
-                    let Ok((len, addr)) = socket.recv_from(&mut buf).await else {
-                        break;
+                    let (len, addr) = match socket.recv_from(&mut buf).await {
+                        Ok(packet) => packet,
+                        Err(error) if socket.is_truncated_datagram(&error) => continue,
+                        Err(_) => break,
                     };
 
                     tracing::debug!(?len, ?addr, "got raw packet");
@@ -259,11 +264,17 @@ mod tests {
             Ok(data.len())
         }
 
+        fn is_truncated_datagram(&self, error: &io::Error) -> bool {
+            error.kind() == io::ErrorKind::InvalidData
+        }
         async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
             let packet = self.incoming.lock().await.pop_front();
             let Some((packet, addr)) = packet else {
                 return std::future::pending().await;
             };
+            if packet.len() > buf.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             buf[..packet.len()].copy_from_slice(&packet);
             Ok((packet.len(), addr))
         }
@@ -328,6 +339,36 @@ mod tests {
         }
 
         panic!("punched socket was not recorded");
+    }
+
+    #[tokio::test]
+    async fn candidate_ignores_late_stun_reply_before_hole_punch_packet() {
+        let array = UdpSocketArray::new(0, Arc::new(MockFactory::new()));
+        let tid = 7;
+        let stun_addr = SocketAddr::from(([192, 0, 2, 1], 3478));
+        let peer_addr = SocketAddr::from(([192, 0, 2, 2], 1234));
+        let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+            .into_bytes()
+            .to_vec();
+        let socket = Arc::new(MockSocket::new(
+            SocketAddr::from(([127, 0, 0, 1], 20000)),
+            vec![(vec![0; 2049], stun_addr), (packet, peer_addr)],
+        ));
+        array.add_interest_tid(tid);
+        array.add_new_socket(socket.clone()).await.unwrap();
+
+        let punched = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(punched) = array.try_fetch_punched_socket(tid) {
+                    break punched;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(punched.remote_addr, peer_addr);
+        assert!(Arc::ptr_eq(&punched.socket, &socket));
     }
 
     #[tokio::test]

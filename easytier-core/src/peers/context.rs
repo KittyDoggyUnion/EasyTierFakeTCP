@@ -186,6 +186,7 @@ impl PeerRuntimeSnapshot {
             },
             easytier_version,
             avoid_relay_data_preference,
+            direct_rules: None,
             flags,
             pinned_peers,
             peer_group_memberships,
@@ -272,6 +273,8 @@ pub(crate) struct CorePeerContextAdapters {
 /// Peer context backed by one core-owned submitted snapshot and its instance
 /// runtime resources.
 pub(crate) struct CorePeerContext {
+    pub(crate) pair_policies: super::direct_policy::PairPolicies,
+    pub(crate) punch_book: crate::connectivity::hole_punch::diagnostics::PunchBook,
     config: CoreRuntimeConfigStore,
     foreign_parent: Option<CoreRuntimeConfigStore>,
     avoid_relay_data_preference: AtomicBool,
@@ -329,6 +332,9 @@ impl CorePeerContext {
                 .map_or_else(CredentialManager::new, CredentialManager::from_storage),
         );
         Self {
+            pair_policies: super::direct_policy::PairPolicies::new(
+                config.snapshot().peer.direct_rules.as_ref(),
+            ),
             instance_recv_limiter: Arc::new(ArcSwapOption::new(
                 config.snapshot().peer.instance_recv_bucket(),
             )),
@@ -342,6 +348,7 @@ impl CorePeerContext {
             credentials,
             trusted_keys: Arc::new(TrustedKeyMapManager::new()),
             send_queue_slots: Arc::new(Semaphore::new(NETWORK_QUEUE_SLOTS)),
+            punch_book: Default::default(),
             peer_events: tokio::sync::broadcast::channel(PEER_EVENT_CAPACITY).0,
             events: adapters.events,
         }
@@ -591,6 +598,14 @@ impl PeerPacketPolicy {
 }
 
 pub(crate) trait PeerContext: Send + Sync {
+    fn pair_policies(&self) -> Option<&super::direct_policy::PairPolicies> {
+        None
+    }
+    fn direct_mode(&self, id: PeerId) -> crate::config::direct::DirectMode {
+        self.pair_policies()
+            .map(|p| p.get(id).mode)
+            .unwrap_or_default()
+    }
     fn host_routing_policy(&self) -> HostRoutingPolicy {
         HostRoutingPolicy::default()
     }
@@ -796,6 +811,8 @@ pub(crate) trait PeerContext: Send + Sync {
         None
     }
 
+    fn punch_admitted(&self, _info: &easytier_proto::core_peer::peer::PeerConnInfo) {}
+
     fn issue_event(&self, _event: PeerEvent) {}
 
     fn subscribe_peer_events(&self) -> Option<PeerContextEventSubscriber> {
@@ -813,6 +830,9 @@ pub(crate) fn secret_proof_from_secret(secret: &str, challenge: &[u8]) -> Option
 }
 
 impl PeerContext for CorePeerContext {
+    fn pair_policies(&self) -> Option<&super::direct_policy::PairPolicies> {
+        Some(&self.pair_policies)
+    }
     fn max_direct_conns_per_peer_in_foreign_network(&self) -> usize {
         self.snapshot().max_direct_conns_per_peer_in_foreign_network
     }
@@ -1130,7 +1150,24 @@ impl PeerContext for CorePeerContext {
         self.get_or_create_limiter(&format!("peer:foreign:{network_name}:forward"), bps)
     }
 
+    fn punch_admitted(&self, info: &easytier_proto::core_peer::peer::PeerConnInfo) {
+        if let Some(protocol) = info.tunnel.as_ref().and_then(|t| {
+            crate::connectivity::hole_punch::diagnostics::tunnel_protocol(&t.tunnel_type)
+        }) {
+            self.punch_book
+                .admitted(info.peer_id, protocol, &info.conn_id);
+        }
+    }
+
     fn issue_event(&self, event: PeerEvent) {
+        if let PeerEvent::PeerConnRemoved(info) = &event
+            && let Some(protocol) = info.tunnel.as_ref().and_then(|t| {
+                crate::connectivity::hole_punch::diagnostics::tunnel_protocol(&t.tunnel_type)
+            })
+        {
+            self.punch_book
+                .closed(info.peer_id, protocol, &info.conn_id);
+        }
         let context_event = match &event {
             PeerEvent::PeerAdded(peer_id) => PeerContextEvent::PeerAdded(*peer_id),
             PeerEvent::PeerRemoved(peer_id) => PeerContextEvent::PeerRemoved(*peer_id),

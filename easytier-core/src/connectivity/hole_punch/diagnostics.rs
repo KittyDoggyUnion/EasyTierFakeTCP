@@ -1,0 +1,382 @@
+//! Recent punch observations for a single instance. No packet payloads,
+//! addresses, credentials, RPC error text or cross-instance state.
+use crate::{config::PeerId, proto::common::PunchDiagnostic};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
+pub(crate) enum Reason {
+    Disabled,
+    Unsupported,
+    Excluded,
+    Conflict,
+    Unmatched,
+    Policy,
+    Connected,
+    LocalUnknown,
+    RemoteUnknown,
+    Symmetric,
+    Waiting,
+    Ineligible,
+    Retry,
+    Scheduled,
+    NoService,
+    RpcTimeout,
+    RpcError,
+    Failed,
+    Admitted,
+    Cancelled,
+    Responding,
+    Disconnected,
+}
+
+pub(crate) fn sampled_at_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn now() -> i64 {
+    (sampled_at_ms() / 1000) as i64
+}
+
+type Key = (PeerId, &'static str);
+
+#[derive(Default)]
+struct Entry {
+    value: PunchDiagnostic,
+    selection: Option<Reason>,
+    required_by_peer: bool,
+    attempt: Option<Arc<()>>,
+    admitted_id: Option<String>,
+}
+
+pub(crate) fn tunnel_protocol(kind: &str) -> Option<&'static str> {
+    match kind {
+        "udp" | "udp6" => Some("udp"),
+        "tcp" | "tcp6" => Some("tcp"),
+        "faketcp" | "faketcp6" | "faketcp_linux_bpf" | "faketcp_windivert" | "faketcp_pnet"
+        | "faketcp_macos_bpf" | "faketcp_pcap" => Some("faketcp"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PunchBook(Arc<Mutex<HashMap<Key, Entry>>>);
+
+pub(crate) trait PunchPolicy: Send + Sync + 'static {
+    fn mode(&self, peer: PeerId) -> crate::config::direct::DirectMode;
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64>;
+}
+
+pub(crate) trait PunchSource {
+    type Rules: PunchPolicy + Clone;
+    fn punches(&self) -> &PunchBook;
+    fn policies(&self) -> &Self::Rules;
+    fn has_protocol(&self, peer: PeerId, protocol: &str) -> bool;
+
+    fn allow_punch(&self, peer: PeerId, protocol: &'static str) -> bool {
+        if !self.policies().mode(peer).permits(Some(protocol)) {
+            self.punches().decision(peer, protocol, Reason::Excluded);
+            return false;
+        }
+        true
+    }
+
+    fn already_direct(&self, peer: PeerId, protocol: &'static str, any: bool) -> bool {
+        if self.policies().mode(peer).target() == Some(protocol) {
+            self.has_protocol(peer, protocol)
+        } else {
+            any
+        }
+    }
+
+    // Yield one existing retry interval only to an eligible first attempt.
+    // Missing, unsupported and failed preferred transports never block fallback.
+    fn defer_fallback(&self, peer: PeerId, protocol: &'static str) -> bool {
+        let crate::config::direct::DirectMode::Prefer(first) = self.policies().mode(peer) else {
+            return false;
+        };
+        if first == protocol {
+            return false;
+        }
+        self.punches()
+            .0
+            .lock()
+            .unwrap()
+            .get(&(peer, first))
+            .is_some_and(|r| {
+                r.selection == Some(Reason::Scheduled)
+                    && (r.value.outcome.is_empty() || r.attempt.is_some())
+            })
+    }
+}
+
+fn entry(records: &mut HashMap<Key, Entry>, key: Key) -> &mut Entry {
+    records.entry(key).or_insert_with(|| Entry {
+        value: PunchDiagnostic {
+            peer_id: key.0,
+            protocol: key.1.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+impl PunchBook {
+    // Only direct peer-to-peer reports can establish a conflict. A declined
+    // punch could also have come from an automatic or a legacy peer.
+    pub(crate) fn observe_requirement(&self, id: PeerId, required: Option<&str>) {
+        let mut records = self.0.lock().unwrap();
+        for name in ["udp", "tcp", "faketcp"] {
+            if required == Some(name) {
+                entry(&mut records, (id, name)).required_by_peer = true;
+            } else if let Some(previous) = records.get_mut(&(id, name)) {
+                previous.required_by_peer = false;
+            }
+        }
+    }
+
+    pub(crate) fn conflicts_with(
+        &self,
+        id: PeerId,
+        mode: crate::config::direct::DirectMode,
+    ) -> bool {
+        let Some(local) = mode.required_protocol() else {
+            return false;
+        };
+        let records = self.0.lock().unwrap();
+        ["udp", "tcp", "faketcp"].into_iter().any(|name| {
+            name != local && records.get(&(id, name)).is_some_and(|r| r.required_by_peer)
+        })
+    }
+
+    pub(crate) fn decision(&self, id: PeerId, protocol: &'static str, reason: Reason) {
+        let mut records = self.0.lock().unwrap();
+        let record = entry(&mut records, (id, protocol));
+        record.selection = Some(reason);
+        let data = &mut record.value;
+        let name: &'static str = reason.into();
+        if data.decision != name {
+            data.decision = name.to_owned();
+            data.observed_at = now();
+        }
+    }
+
+    pub(crate) fn attempt(
+        &self,
+        id: PeerId,
+        protocol: &'static str,
+        role: &'static str,
+    ) -> Attempt {
+        let key = (id, protocol);
+        let token = Arc::new(());
+        let mut records = self.0.lock().unwrap();
+        let record = entry(&mut records, key);
+        record.attempt = Some(token.clone());
+        record.value.role = role.into();
+        record.value.attempt_at = now();
+        record.value.retry_at = 0;
+        record.value.outcome = "probing".into();
+        Attempt {
+            book: self.clone(),
+            key,
+            token,
+        }
+    }
+
+    // Peer admission, unlike a successful STUN response, identifies the real
+    // connection. Its close event is the only one allowed to mark it lost.
+    pub(crate) fn admitted(&self, id: PeerId, protocol: &'static str, conn: &str) {
+        let mut records = self.0.lock().unwrap();
+        let rec = entry(&mut records, (id, protocol));
+        rec.admitted_id = Some(conn.to_owned());
+        if rec.attempt.take().is_none() {
+            rec.value.role = "responder".into();
+        }
+        rec.value.outcome = "admitted".into();
+        rec.value.attempt_at = now();
+        rec.value.retry_at = 0;
+    }
+
+    pub(crate) fn closed(&self, id: PeerId, protocol: &'static str, conn: &str) {
+        let mut records = self.0.lock().unwrap();
+        if let Some(rec) = records.get_mut(&(id, protocol))
+            && rec.admitted_id.as_deref() == Some(conn)
+        {
+            rec.admitted_id = None;
+            if rec.value.outcome == "admitted" {
+                rec.value.outcome = <&'static str>::from(Reason::Disconnected).to_owned();
+                rec.value.attempt_at = now();
+            }
+        }
+    }
+
+    pub(crate) fn retain(&self, peers: impl IntoIterator<Item = PeerId>) {
+        let active = peers.into_iter().collect::<HashSet<_>>();
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(id, _), _| active.contains(id));
+    }
+
+    pub(crate) fn snapshot(&self, peers: &[PeerId]) -> Vec<PunchDiagnostic> {
+        let visible: HashSet<_> = peers.iter().copied().collect();
+        let mut rows = self
+            .0
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|record| visible.contains(&record.value.peer_id))
+            .map(|record| record.value.clone())
+            .collect::<Vec<_>>();
+        let at = now();
+        for row in &mut rows {
+            if row.retry_at <= at {
+                row.retry_at = 0;
+            }
+        }
+        rows.sort_by(|a, b| (a.peer_id, &a.protocol).cmp(&(b.peer_id, &b.protocol)));
+        rows
+    }
+}
+
+// A late timeout, abort or previous incarnation of a peer cannot overwrite
+// the outcome of a newer attempt. Aborted tasks release their slot on drop.
+pub(crate) struct Attempt {
+    book: PunchBook,
+    key: Key,
+    token: Arc<()>,
+}
+
+impl Attempt {
+    pub(crate) fn peer(&self) -> PeerId {
+        self.key.0
+    }
+    pub(crate) fn finish(self, reason: Reason) {
+        self.complete(reason, 0);
+    }
+    pub(crate) fn unavailable(self, seconds: i64) {
+        self.complete(Reason::NoService, seconds);
+    }
+
+    fn complete(&self, reason: Reason, seconds: i64) {
+        let mut records = self.book.0.lock().unwrap();
+        let Some(record) = records.get_mut(&self.key) else {
+            return;
+        };
+        if !record
+            .attempt
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &self.token))
+        {
+            return;
+        }
+        record.attempt = None;
+        let at = now();
+        let name: &'static str = reason.into();
+        record.value.outcome = name.into();
+        record.value.attempt_at = at;
+        if seconds > 0 {
+            record.value.decision = "retry".into();
+            record.value.observed_at = at;
+            record.value.retry_at = at + seconds;
+        }
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.complete(Reason::Cancelled, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outcome_survives_cancellation_and_a_later_scheduling_decision() {
+        let book = PunchBook::default();
+        let old = book.attempt(2, "tcp", "initiator");
+        let accepted = book.attempt(2, "tcp", "responder");
+        accepted.finish(Reason::Admitted);
+        drop(old);
+        book.decision(2, "tcp", Reason::Connected);
+        let result = book.snapshot(&[2]);
+        let tcp = result.iter().find(|d| d.protocol == "tcp").unwrap();
+        assert_eq!(tcp.decision, "connected");
+        assert_eq!(tcp.outcome, "admitted");
+        assert_eq!(tcp.role, "responder");
+        assert!(book.snapshot(&[]).is_empty());
+        book.retain([]);
+        assert!(book.snapshot(&[2]).is_empty());
+    }
+
+    #[test]
+    fn fallback_admission_wins_and_a_different_connection_cannot_close_it() {
+        let book = PunchBook::default();
+        let running = book.attempt(2, "faketcp", "initiator");
+        book.admitted(2, "faketcp", "new");
+        running.finish(Reason::Failed);
+        book.closed(2, "faketcp", "old");
+        assert_eq!(book.snapshot(&[2])[0].outcome, "admitted");
+        book.closed(2, "faketcp", "new");
+        assert_eq!(book.snapshot(&[2])[0].outcome, "disconnected");
+    }
+
+    #[test]
+    fn only_confirmed_incompatible_pair_requirements_are_conflicts() {
+        use crate::config::direct::DirectMode::*;
+        let book = PunchBook::default();
+        book.decision(3, "udp", Reason::Excluded);
+        assert!(!book.conflicts_with(3, Only("tcp")));
+        book.observe_requirement(3, Some("udp"));
+        assert!(book.conflicts_with(3, Only("tcp")));
+        assert!(!book.conflicts_with(3, Only("udp")));
+        assert!(!book.conflicts_with(3, Prefer("tcp")));
+        assert!(!book.conflicts_with(3, Auto));
+        assert!(!book.conflicts_with(4, Only("tcp")));
+        book.observe_requirement(3, Some(""));
+        assert!(!book.conflicts_with(3, Only("tcp")));
+        book.observe_requirement(3, None);
+        assert!(!book.conflicts_with(3, Only("tcp")));
+    }
+
+    #[test]
+    fn viewing_a_partial_snapshot_does_not_cancel_other_pending_attempts() {
+        let book = PunchBook::default();
+        book.decision(2, "udp", Reason::Scheduled);
+        let attempt = book.attempt(3, "tcp", "initiator");
+        let shown = book.snapshot(&[2]);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].peer_id, 2);
+        attempt.finish(Reason::Admitted);
+        let all = book.snapshot(&[2, 3]);
+        assert!(
+            all.iter()
+                .any(|d| d.peer_id == 3 && d.outcome == "admitted")
+        );
+        book.retain([2]);
+        assert_eq!(book.snapshot(&[2, 3]).len(), 1);
+    }
+
+    #[test]
+    fn no_service_has_a_cooldown_but_unknown_does_not_fabricate_an_attempt() {
+        let book = PunchBook::default();
+        book.decision(3, "faketcp", Reason::LocalUnknown);
+        book.attempt(2, "faketcp", "initiator").unavailable(3600);
+        let records = book.snapshot(&[2, 3]);
+        let rejected = records.iter().find(|d| d.peer_id == 2).unwrap();
+        let unknown = records.iter().find(|d| d.peer_id == 3).unwrap();
+        assert_eq!(rejected.outcome, "no_service");
+        assert_eq!(rejected.retry_at - rejected.attempt_at, 3600);
+        assert!(unknown.outcome.is_empty());
+        assert_eq!(unknown.decision, "local_unknown");
+    }
+}

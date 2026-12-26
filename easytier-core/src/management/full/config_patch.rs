@@ -102,6 +102,10 @@ where
         if let Some(hostname) = patch.hostname {
             candidate.set_hostname(Some(hostname));
         }
+        if let Some(rules) = patch.direct_rules {
+            crate::config::direct::validate_rules(&rules, candidate.get_id())?;
+            candidate.set_direct_rules((rules != Default::default()).then_some(rules));
+        }
         if let Some(dns) = &patch.dns {
             patch_dns(&candidate, dns)?;
         }
@@ -118,6 +122,7 @@ where
         candidate.patch_flags(FlagsPatch {
             disable_relay_data: patch.disable_relay_data,
             prefer_peer_relay: patch.prefer_peer_relay,
+            enable_enhanced_udp_punch: patch.enable_enhanced_udp_punch,
             ..Default::default()
         });
         if let Some(enabled) = patch.ipv6_public_addr_provider {

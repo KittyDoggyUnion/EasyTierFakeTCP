@@ -510,7 +510,8 @@ impl PeerConn {
             latency_stats: Arc::new(WindowLatency::new(15)),
             fast_ping: Arc::new(AtomicBool::new(false)),
             throughput,
-            loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            // The pinger only writes percentages in 0..=100 after a completed sample.
+            loss_rate_stats: Arc::new(AtomicU32::new(u32::MAX)),
             liveness,
             fec,
 
@@ -556,6 +557,11 @@ impl PeerConn {
 
     pub(crate) fn is_attached(&self) -> bool {
         self.origin == PeerConnectionOrigin::Attached
+    }
+
+    pub(crate) fn direct_protocol(&self) -> Option<&'static str> {
+        let info = self.tunnel_info.as_ref()?;
+        crate::connectivity::hole_punch::diagnostics::tunnel_protocol(&info.tunnel_type)
     }
 
     pub fn is_hole_punched(&self) -> bool {
@@ -1894,6 +1900,13 @@ impl PeerConn {
     }
 
     #[cfg(test)]
+    pub(super) fn label_tunnel_for_test(&mut self, name: &str) {
+        self.tunnel_info
+            .get_or_insert_with(Default::default)
+            .tunnel_type = name.to_owned();
+    }
+
+    #[cfg(test)]
     pub(super) fn record_latency_for_test(&self, latency_us: u32) {
         self.latency_stats.record_latency(latency_us);
     }
@@ -1912,6 +1925,7 @@ impl PeerConn {
 
     pub fn get_conn_info(&self) -> PeerConnInfo {
         let info = self.info.as_ref().unwrap();
+        let loss = self.loss_rate_stats.load(Ordering::Relaxed);
         PeerConnInfo {
             conn_id: self.conn_id.to_string(),
             my_peer_id: self.my_peer_id,
@@ -1920,7 +1934,12 @@ impl PeerConn {
             tunnel: self.tunnel_info.clone(),
             stats: Some(self.get_stats()),
             fec: self.fec.as_ref().map(|fec| fec.stats()),
-            loss_rate: (f64::from(self.loss_rate_stats.load(Ordering::Relaxed)) / 100.0) as f32,
+            has_loss_samples: Some(loss != u32::MAX),
+            loss_rate: if loss == u32::MAX {
+                0.0
+            } else {
+                (f64::from(loss) / 100.0) as f32
+            },
             is_client: self.is_client.unwrap_or_default(),
             network_name: info.network_name.clone(),
             is_closed: self.is_closed(),

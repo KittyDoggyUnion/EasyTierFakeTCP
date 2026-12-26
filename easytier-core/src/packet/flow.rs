@@ -1,11 +1,6 @@
 //! Local IP flow metadata for unfragmented TCP and UDP packets.
 
-use std::{
-    hash::{BuildHasher, RandomState},
-    net::SocketAddr,
-    num::NonZeroU64,
-    sync::LazyLock,
-};
+use std::net::SocketAddr;
 
 use super::{
     ZCPacket,
@@ -19,15 +14,15 @@ pub struct FlowKey {
     pub protocol: u8,
 }
 
-/// Process-local correlation token, not a unique identifier or a wire field.
-/// Each peer independently hashes this token into its binding table.
+/// Keep the exact local identity until the peer picks a bucket. A truncated
+/// hash alone cannot distinguish an active flow from a new colliding flow.
+/// This metadata is never serialized into the tunnel.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct FlowHash(NonZeroU64);
+pub(crate) struct FlowHash(FlowKey);
 
 impl From<FlowKey> for FlowHash {
     fn from(key: FlowKey) -> Self {
-        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        Self(NonZeroU64::new(HASHER.hash_one(key)).unwrap_or(NonZeroU64::MIN))
+        Self(key)
     }
 }
 

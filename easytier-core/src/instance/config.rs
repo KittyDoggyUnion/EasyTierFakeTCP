@@ -226,7 +226,7 @@ impl CoreInstanceConfig {
             config.get_proxy_cidrs()
         };
 
-        let peer_snapshot =
+        let mut peer_snapshot =
             crate::config::peers::PeerRuntimeSnapshot::from_host_input(PeerRuntimeSnapshotInput {
                 node: NodeConfig {
                     peer_id: None,
@@ -282,6 +282,21 @@ impl CoreInstanceConfig {
                     MAX_DIRECT_CONNS_PER_PEER_IN_FOREIGN_NETWORK,
                 hmac_secret_digest: false,
             });
+        peer_snapshot.direct_rules = config.get_direct_rules();
+        if let Some(rules) = &peer_snapshot.direct_rules {
+            crate::config::direct::validate_rules(rules, instance_id)?;
+            peer_snapshot.runtime.feature_flags.direct_member = rules
+                .member_id
+                .as_deref()
+                .map(uuid::Uuid::parse_str)
+                .transpose()?
+                .map(Into::into);
+        }
+        peer_snapshot.runtime.feature_flags.support_direct_rules = true;
+        peer_snapshot
+            .runtime
+            .feature_flags
+            .persistent_direct_identity = config.has_persistent_instance_id();
         let peer = PortablePeerManagerConfig {
             snapshot: peer_snapshot,
             route_algo: RouteAlgoType::Ospf,
@@ -655,6 +670,34 @@ stun_servers_v6 = ["custom-v6.example.com:3478"]
         config.set_tcp_stun_servers(Some(defaults.tcp_servers));
         config.set_stun_servers_v6(Some(defaults.udp_v6_servers));
         assert_roundtrip(config);
+    }
+
+    #[test]
+    fn generated_ids_do_not_advertise_persistent_rule_identity_until_reloaded_from_disk() {
+        let ephemeral = TomlConfig::default();
+        let generated = ephemeral.get_id();
+        ephemeral.set_id(generated);
+        assert!(!ephemeral.has_persistent_instance_id());
+        let config = CoreInstanceConfig::from_toml(&ephemeral).unwrap();
+        assert!(
+            !config
+                .peer
+                .snapshot
+                .runtime
+                .feature_flags
+                .persistent_direct_identity
+        );
+        let persisted =
+            TomlConfig::new_from_str(&format!("instance_id = \"{generated}\"")).unwrap();
+        let config = CoreInstanceConfig::from_toml(&persisted).unwrap();
+        assert!(
+            config
+                .peer
+                .snapshot
+                .runtime
+                .feature_flags
+                .persistent_direct_identity
+        );
     }
 
     #[test]

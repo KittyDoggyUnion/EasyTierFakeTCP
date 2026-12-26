@@ -71,4 +71,7 @@ const EasytierFrontendLib: { install: (app: App, options?: FrontendLibOptions) =
 
 export default EasytierFrontendLib;
 
+export { default as NatStatus } from './components/NatStatus.vue'
+export { default as PeerDetails } from './components/PeerDetails.vue'
+export * as StatusDisplay from './modules/statusDisplay'
 export { Config, ConfigEditDialog, RemoteManagement, Status, UrlListInput, I18nUtils, NetworkTypes, Api, Utils };

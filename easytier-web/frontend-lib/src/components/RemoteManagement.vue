@@ -161,15 +161,32 @@ watch(networkIsDisabled, async (newVal, oldVal) => {
     }
 });
 
+const editTargets = ref<NetworkTypes.DirectTarget[]>([])
+const editP2pSupported = ref<boolean>()
+const editEnhancedUdp = ref<boolean>()
+let editRequest = 0
 const loadCurrentNetworkConfig = async () => {
-    currentNetworkConfig.value = undefined;
+    const request = ++editRequest
+    const selected = selectedInstanceId.value?.uuid
+    const api = props.api
+    currentNetworkConfig.value = undefined
+    editTargets.value = []
+    editEnhancedUdp.value = undefined
+    editP2pSupported.value = undefined
+    if (!selected) return false
 
-    if (!selectedInstanceId.value) {
-        return;
-    }
-
-    let ret = await props.api.get_network_config(selectedInstanceId.value!.uuid);
-    currentNetworkConfig.value = ret;
+    const current = curNetworkInfo.value?.instance_id === selected ? curNetworkInfo.value.detail : undefined
+    const [form, detail] = await Promise.all([
+        api.get_network_config(selected),
+        networkIsDisabled.value ? undefined : current ?? Promise.resolve(api.get_network_info(selected)).catch(() => undefined),
+    ])
+    if (request !== editRequest || props.api !== api || selectedInstanceId.value?.uuid !== selected)
+        return false
+    editTargets.value = NetworkTypes.standaloneTargets(selected, detail?.routes)
+    editEnhancedUdp.value = detail?.enhanced_udp_punch_enabled
+    editP2pSupported.value = detail?.running ? detail.sampled_at_ms != null && String(detail.sampled_at_ms) !== '0' : undefined
+    currentNetworkConfig.value = form
+    return true
 }
 
 const stopNetwork = async () => {
@@ -260,6 +277,9 @@ const newNetwork = async () => {
     const newNetworkConfig = props.newConfigGenerator?.() ?? NetworkTypes.DEFAULT_NETWORK_CONFIG();
     await props.api.save_config(newNetworkConfig);
     selectedInstanceId.value = { uuid: newNetworkConfig.instance_id };
+    editTargets.value = []
+    editP2pSupported.value = undefined
+    editEnhancedUdp.value = undefined
     currentNetworkConfig.value = newNetworkConfig;
     await loadNetworkInstanceIds();
 }
@@ -281,15 +301,11 @@ const formatError = (error: unknown): string => {
 
 const editNetwork = async () => {
     if (!instanceId.value) {
-        toast.add({ severity: 'error', summary: 'Error', detail: 'No network instance selected', life: 2000 });
-        return;
+        toast.add({ severity: 'error', summary: 'Error', detail: 'No network instance selected', life: 2000 })
+        return
     }
-
     try {
-        let ret = await props.api.get_network_config(instanceId.value!);
-        console.debug("editNetwork", ret);
-        currentNetworkConfig.value = ret;
-        isEditingNetwork.value = true; // Switch to editing mode instead
+        if (await loadCurrentNetworkConfig()) isEditingNetwork.value = true
     } catch (e: any) {
         console.error(e);
         toast.add({ severity: 'error', summary: 'Error', detail: 'Failed to edit network, error: ' + formatError(e), life: 2000 });
@@ -316,7 +332,7 @@ const loadCurrentNetworkInfo = async () => {
     }
 
     let network_info = await props.api.get_network_info(selected);
-    if (selectedInstanceId.value?.uuid !== selected) {
+    if (selectedInstanceId.value?.uuid !== selected || !needShowNetworkStatus.value) {
         return;
     }
 
@@ -627,7 +643,8 @@ onUnmounted(() => {
 
                 <Divider />
 
-                <Config :derp-map-api="api" :cur-network="currentNetworkConfig" :config-invalid="!currentNetworkConfig"
+                <Config v-if="currentNetworkConfig" :key="selectedInstanceId?.uuid" :derp-map-api="api" :cur-network="currentNetworkConfig"
+                    :direct-targets="editTargets" :enhanced-udp-applied="editEnhancedUdp" :p2p-supported="currentNetworkControl.editable.value && (editP2pSupported ?? true)" :config-invalid="!currentNetworkConfig"
                     @run-network="saveAndRunNewNetwork"></Config>
             </div>
 

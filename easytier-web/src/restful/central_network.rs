@@ -56,6 +56,7 @@ struct ListCredentialsJsonResp {
 #[derive(Debug, serde::Deserialize)]
 struct SetMemberConfigJsonReq {
     config: easytier::common::config::NetworkConfig,
+    edited_direct_targets: Option<Vec<Uuid>>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -207,11 +208,12 @@ impl CentralNetworkApi {
         Json(request): Json<SetMemberConfigJsonReq>,
     ) -> Result<Json<MemberInfo>, HttpHandleError> {
         service
-            .set_member_config(
+            .save_member_edits(
                 authed_user_id(&auth).await?,
                 network_id,
                 device_id,
                 request.config,
+                request.edited_direct_targets,
             )
             .await
             .map(Json)

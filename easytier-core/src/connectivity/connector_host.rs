@@ -80,6 +80,7 @@ impl HostConnectorEnvironmentSnapshot {
                 .map(Into::into)
                 .collect(),
             listeners: Default::default(),
+            required_protocol: None,
         }
     }
 
@@ -770,7 +771,7 @@ mod tests {
         );
 
         let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(BaseController::default(), GetIpListRequest::default())
             .await
             .unwrap();
 
@@ -816,7 +817,7 @@ mod tests {
         );
 
         let response = handler
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(BaseController::default(), GetIpListRequest::default())
             .await
             .unwrap();
 

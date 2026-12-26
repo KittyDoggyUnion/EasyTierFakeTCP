@@ -41,6 +41,7 @@ const BOOLEAN_CONFIG_FIELDS = [
   'disable_encryption',
   'enable_socks5',
   'disable_udp_hole_punching',
+  'enable_enhanced_udp_punch',
   'enable_magic_dns',
   'enable_private_mode',
   'enable_quic_proxy',
@@ -228,7 +229,11 @@ function mountRemoteManagement(api: ReturnType<typeof makeRemoteApi>) {
     },
     global: {
       stubs: {
-        Config: true,
+        Config: {
+          name: 'Config',
+          props: ['curNetwork', 'directTargets', 'enhancedUdpApplied', 'p2pSupported'],
+          template: '<div data-stub="config" />',
+        },
         ConfigEditDialog: true,
         Status: true,
       },
@@ -237,6 +242,65 @@ function mountRemoteManagement(api: ReturnType<typeof makeRemoteApi>) {
 }
 
 describe('RemoteManagement config save', () => {
+  it('switches the form, reported UDP state and eligible targets together and ignores a late response', async () => {
+    const second = INSTANCE_ID.slice(0, -1) + '2'
+    const other = INSTANCE_ID.slice(0, -1) + '3'
+    let delayed = false
+    let release: (value: NetworkConfig) => void = () => {}
+    const api = makeRemoteApi({
+      get_network_metas: vi.fn(async (ids: string[]) => ({
+        metas: Object.fromEntries(ids.map(id => [id, { network_name: id, config_permission: 0 }])),
+      })),
+      get_network_config: vi.fn(async (id: string) => {
+        if (id === INSTANCE_ID && delayed) return await new Promise<NetworkConfig>(resolve => { release = resolve })
+        return { ...makeFlagConfig(), instance_id: id }
+      }),
+      list_network_instance_ids: vi.fn(async () => ({
+        disabled_inst_ids: [], running_inst_ids: [INSTANCE_UUID, { ...INSTANCE_UUID, part4: 2 }],
+      })),
+      get_network_info: vi.fn(async (id: string) => id === second ? { running: true } : ({
+        running: true, sampled_at_ms: '1234567', enhanced_udp_punch_enabled: true,
+        routes: [{ inst_id: other, hostname: 'Only in A', feature_flag: { persistent_direct_identity: true, support_direct_rules: true } }],
+      })),
+    })
+    const wrapper = mountRemoteManagement(api)
+    try {
+      await settleRemoteManagement()
+      await wrapper.get('[data-menu="web.device_management.edit_network"]').trigger('click')
+      await settleRemoteManagement()
+      const form = () => wrapper.getComponent({ name: 'Config' }).props() as any
+      expect(form().p2pSupported).toBe(true)
+      expect(form().directTargets[0].target).toBe(other)
+      expect(form().enhancedUdpApplied).toBe(true)
+      await wrapper.setProps({ instanceId: second })
+      await settleRemoteManagement()
+      expect(form().directTargets).toHaveLength(0)
+      expect(form().enhancedUdpApplied).toBeUndefined()
+      expect(form().p2pSupported).toBe(false)
+      delayed = true
+      await wrapper.setProps({ instanceId: INSTANCE_ID })
+      await settleRemoteManagement()
+      await wrapper.setProps({ instanceId: second })
+      await settleRemoteManagement()
+      release(makeFlagConfig())
+      await settleRemoteManagement()
+      expect(form().curNetwork.instance_id).toBe(second)
+      expect(form().directTargets).toHaveLength(0)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps connectivity controls locked for read-only saved profiles', async () => {
+    const wrapper = mountRemoteManagement(makeRemoteApi())
+    try {
+      await settleRemoteManagement()
+      expect(wrapper.getComponent({ name: 'Config' }).props('p2pSupported')).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('saves the current network config without dropping boolean fields', async () => {
     const config = makeFlagConfig()
     const expectedFlags = snapshotBooleanConfigFields(config)

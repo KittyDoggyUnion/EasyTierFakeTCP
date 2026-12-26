@@ -463,6 +463,10 @@ export interface NetworkInstanceRunningInfo {
   routes: Route[]
   peers: PeerInfo[]
   peer_route_pairs: PeerRoutePair[]
+  punch_diagnostics?: PunchDiagnostic[]
+  sampled_at_ms?: number | string
+  applied_direct_rules?: NetworkConfig['direct_rules']
+  enhanced_udp_punch_enabled?: boolean
   running: boolean
   error_msg?: string
 }
@@ -515,7 +519,55 @@ export interface NodeInfo {
   peer_id: number
 }
 
+export interface PunchDiagnostic {
+  peer_id: number
+  protocol: string
+  decision?: string
+  outcome?: string
+  observed_at?: number | string
+  attempt_at?: number | string
+  role?: string
+  retry_at?: number | string
+  path_unavailable?: boolean
+}
+
+export interface DirectTarget {
+  target: string
+  name: string
+  ambiguous?: boolean
+  online?: boolean
+  applied?: boolean | null
+  supported?: boolean
+}
+
+export function standaloneTargets(instance: string, routes: Route[] = []): DirectTarget[] {
+  const found = new Map<string, DirectTarget>()
+  for (const row of routes) {
+    const target = row.inst_id?.toLowerCase()
+    if (!target || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/.test(target)
+      || target === '00000000-0000-0000-0000-000000000000' || target === instance?.toLowerCase()
+      || row.feature_flag?.direct_member || row.feature_flag?.is_public_server
+      || row.feature_flag?.overlay_owner_peer_id != null) continue
+    const existing = found.get(target)
+    if (existing) existing.ambiguous = true
+    else found.set(target, {
+      target, name: row.hostname || target, supported: row.feature_flag?.support_direct_rules === true,
+      ambiguous: row.feature_flag?.persistent_direct_identity !== true,
+    })
+  }
+  return Array.from(found.values())
+}
+
+export interface NatProbe {
+  state?: number | string
+  observed_at?: number | string
+  last_success_at?: number | string
+  last_success_type?: number | string
+}
+
 export interface StunInfo {
+  udp_probe?: NatProbe
+  tcp_probe?: NatProbe
   udp_nat_type?: number | string
   tcp_nat_type?: number | string
   last_update_time?: number | string
@@ -537,7 +589,7 @@ export interface Route {
 export interface PeerInfo {
   peer_id: number
   conns: PeerConnInfo[]
-  default_conn_id?: CommonUuid
+  default_conn_id?: CommonUuid | string
 }
 
 export interface PeerConnInfo {
@@ -549,6 +601,8 @@ export interface PeerConnInfo {
   tunnel?: TunnelInfo
   stats?: PeerConnStats
   loss_rate?: number | string
+  has_loss_samples?: boolean
+  is_closed?: boolean
 }
 
 export interface PeerRoutePair {

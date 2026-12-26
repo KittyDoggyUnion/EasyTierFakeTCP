@@ -2859,6 +2859,78 @@ impl PeerRouteServiceImpl {
         snapshot
     }
 
+    // A relay fallback needs a real next hop. Keep a verified two-hop
+    // alternative only when both edges exist, and never override the
+    // routing table or its ordinary least-cost decision.
+    fn observe_direct_peers(&self, snapshot: &OspfRouteSnapshot) {
+        let Some(policies) = self.context.pair_policies() else {
+            return;
+        };
+        let lookup = snapshot.lookup();
+        let mut alternatives = std::collections::HashMap::new();
+        if let Some(local) = lookup.conn_map.get(&self.my_peer_id) {
+            for &hop in &local.connected_peers {
+                let Some(neighbor) = lookup.conn_map.get(&hop) else {
+                    continue;
+                };
+                let flags = lookup.feature_flags(hop);
+                if flags.disable_relay_data
+                    || flags.overlay_owner_peer_id.is_some()
+                    || snapshot.suppressed_peer_ids.contains(&hop)
+                    || hop == self.my_peer_id
+                    || !neighbor.connected_peers.contains(&self.my_peer_id)
+                {
+                    continue;
+                }
+                for &dest in &neighbor.connected_peers {
+                    if dest == hop
+                        || dest == self.my_peer_id
+                        || !local.connected_peers.contains(&dest)
+                        || !lookup
+                            .conn_map
+                            .get(&dest)
+                            .is_some_and(|r| r.connected_peers.contains(&hop))
+                    {
+                        continue;
+                    }
+                    let rank = (flags.avoid_relay_data, hop);
+                    alternatives
+                        .entry(dest)
+                        .and_modify(|old| *old = std::cmp::min(*old, rank))
+                        .or_insert(rank);
+                }
+            }
+        }
+        policies.observe(
+            snapshot
+                .peer_infos
+                .iter()
+                .filter(|p| {
+                    p.peer_id != self.my_peer_id
+                        && self.route_table.get_next_hop(p.peer_id).is_some()
+                })
+                .map(|p| crate::peers::direct_policy::ObservedPeer {
+                    peer_id: p.peer_id,
+                    instance: p
+                        .info
+                        .inst_id
+                        .filter(|_| {
+                            p.info
+                                .feature_flag
+                                .is_some_and(|f| f.persistent_direct_identity)
+                        })
+                        .map(Into::into),
+                    member: p
+                        .info
+                        .feature_flag
+                        .and_then(|flag| flag.direct_member)
+                        .map(Into::into),
+                    alternate: alternatives.get(&p.peer_id).map(|(_, id)| *id),
+                })
+                .collect(),
+        );
+    }
+
     fn update_route_table(&self) {
         self.cost_calculator
             .write()
@@ -2877,6 +2949,7 @@ impl PeerRouteServiceImpl {
         );
 
         drop(calc_locked);
+        self.observe_direct_peers(&route_snapshot);
 
         self.cost_calculator
             .write()

@@ -323,6 +323,8 @@ where
     T: UdpHolePunchTransportSink + 'static,
 {
     inner: CoreUdpHolePunchServer<R, T>,
+    punches: super::super::diagnostics::PunchBook,
+    policies: Arc<dyn super::super::diagnostics::PunchPolicy>,
 }
 
 impl<R, T> UdpHolePunchRpcEndpoint<R, T>
@@ -335,9 +337,26 @@ where
         transport_sink: Arc<T>,
         sym_punch_lock: UdpSymPunchLock,
         runtime: Arc<R>,
+        punches: super::super::diagnostics::PunchBook,
+        policies: Arc<dyn super::super::diagnostics::PunchPolicy>,
     ) -> Arc<Self> {
         let inner = CoreUdpHolePunchServer::new(runtime, stun, transport_sink, sym_punch_lock);
-        Arc::new(Self { inner })
+        Arc::new(Self {
+            inner,
+            punches,
+            policies,
+        })
+    }
+
+    fn check_caller(&self, controller: &BaseController) -> rpc_types::error::Result<()> {
+        if let Some(id) = controller.source_peer_id()
+            && !self.policies.mode(id).permits(Some("udp"))
+        {
+            self.punches
+                .decision(id, "udp", super::super::diagnostics::Reason::Excluded);
+            return Err(anyhow::anyhow!("direct protocol excluded by this pair").into());
+        }
+        Ok(())
     }
 
     pub(super) async fn start(&self) {
@@ -482,9 +501,14 @@ where
 
     async fn select_punch_listener(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SelectPunchListenerRequest,
     ) -> rpc_types::error::Result<SelectPunchListenerResponse> {
+        self.check_caller(&controller)?;
+        if let Some(id) = controller.source_peer_id() {
+            self.punches
+                .decision(id, "udp", super::super::diagnostics::Reason::Responding);
+        }
         let response = UdpHolePunchInbound::select_punch_listener(
             self,
             select_listener_request_from_rpc(input),
@@ -497,9 +521,10 @@ where
 
     async fn send_punch_packet_cone(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketConeRequest,
     ) -> rpc_types::error::Result<Void> {
+        self.check_caller(&controller)?;
         UdpHolePunchInbound::send_punch_packet_cone(self, cone_request_from_rpc(input)?)
             .await
             .map_err(signal_error_to_rpc_error)?;
@@ -509,9 +534,10 @@ where
 
     async fn send_punch_packet_hard_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketHardSymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
+        self.check_caller(&controller)?;
         let response = UdpHolePunchInbound::send_punch_packet_hard_sym(
             self,
             hard_symmetric_request_from_rpc(input)?,
@@ -524,9 +550,10 @@ where
 
     async fn send_punch_packet_easy_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketEasySymRequest,
     ) -> rpc_types::error::Result<Void> {
+        self.check_caller(&controller)?;
         UdpHolePunchInbound::send_punch_packet_easy_sym(
             self,
             easy_symmetric_request_from_rpc(input)?,
@@ -539,9 +566,10 @@ where
 
     async fn send_punch_packet_both_easy_sym(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: SendPunchPacketBothEasySymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
+        self.check_caller(&controller)?;
         let response = UdpHolePunchInbound::send_punch_packet_both_easy_sym(
             self,
             both_easy_symmetric_request_from_rpc(input)?,

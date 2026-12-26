@@ -751,6 +751,7 @@ pub(crate) struct PeerManagerTrafficCounters {
 }
 
 pub struct PeerManagerCore {
+    pub(crate) punch_book: crate::connectivity::hole_punch::diagnostics::PunchBook,
     my_peer_id: PeerId,
     tasks: Mutex<JoinSet<()>>,
     packet_recv: Arc<Mutex<Option<PacketRecvChanReceiver>>>,
@@ -1129,6 +1130,7 @@ impl PeerManagerCore {
             packet_recv: Arc::new(Mutex::new(Some(packet_recv))),
             peers,
             peer_rpc_mgr,
+            punch_book: core_context.punch_book.clone(),
             peer_rpc_tspt: rpc_tspt,
             peer_packet_process_pipeline,
             nic_packet_process_pipeline,
@@ -1391,6 +1393,21 @@ impl PeerManagerCore {
                 retain_runtime_owned_peer_state(current, next, self.my_peer_id);
             });
         self.context
+            .pair_policies
+            .configure(published.peer.direct_rules.as_ref());
+        if current.peer.flags.enable_enhanced_udp_punch
+            != published.peer.flags.enable_enhanced_udp_punch
+            || current.peer.flags.disable_udp_hole_punching
+                != published.peer.flags.disable_udp_hole_punching
+            || current.peer.flags.disable_sym_hole_punching
+                != published.peer.flags.disable_sym_hole_punching
+        {
+            self.context.pair_policies.notify();
+        }
+        if current.peer.direct_rules != published.peer.direct_rules {
+            self.p2p_demand_notify().notify();
+        }
+        self.context
             .update_recv_limit(&current.peer, &published.peer);
         if let Some(acl) = next_built_acl.as_ref() {
             self.reload_acl(acl.as_ref());
@@ -1501,6 +1518,19 @@ impl PeerManagerCore {
         (self.context.hostname(), self.context.ipv4().map(Into::into))
     }
 
+    pub(crate) fn pair_policies(&self) -> &super::direct_policy::PairPolicies {
+        &self.context.pair_policies
+    }
+
+    pub(crate) fn stun_snapshot(&self) -> StunInfo {
+        self.context.stun_info()
+    }
+
+    pub(crate) fn enhanced_udp_enabled(&self) -> bool {
+        let flags = self.context.flags();
+        flags.enable_enhanced_udp_punch && !flags.disable_udp_hole_punching
+    }
+
     pub fn p2p_policy_flags(&self) -> P2pPolicyFlags {
         let flags = self.context.flags();
         P2pPolicyFlags {
@@ -1597,6 +1627,16 @@ impl PeerManagerCore {
         self.recent_traffic.gc(Instant::now(), |peer_id| {
             self.has_directly_connected_conn(peer_id)
         });
+    }
+
+    pub(crate) fn has_requested_direct_conn(&self, peer_id: PeerId) -> bool {
+        match self.pair_policies().get(peer_id).mode.target() {
+            Some(name) => self
+                .peers
+                .get_peer_by_id(peer_id)
+                .is_some_and(|p| p.has_protocol(name)),
+            None => self.has_directly_connected_conn(peer_id),
+        }
     }
 
     pub fn has_directly_connected_conn(&self, peer_id: PeerId) -> bool {
@@ -1811,6 +1851,7 @@ impl PeerManagerCore {
     }
 
     pub(crate) async fn stop(&self) {
+        self.punch_book.retain([]);
         let mut tasks = {
             let mut task_slot = self.tasks.lock().await;
             std::mem::replace(&mut *task_slot, JoinSet::new())
@@ -2058,6 +2099,13 @@ impl PeerConnectionAdmission {
         let local_identity = self.context.network_identity();
         let is_local_network =
             peer.get_network_identity().network_name == local_identity.network_name;
+        if origin == PeerConnectionOrigin::UdpHolePunch
+            && peer_id_hint.is_some_and(|id| id != peer_id || !is_local_network)
+        {
+            return Err(Error::SecretKeyError(
+                "UDP candidate did not match the negotiated peer".into(),
+            ));
+        }
         if origin == PeerConnectionOrigin::Attached && !is_local_network {
             return Err(Error::SecretKeyError(
                 "attached ring peer must belong to the local network".to_string(),
@@ -3586,7 +3634,8 @@ pub(crate) async fn send_msg_internal(
     let packet_type = msg.peer_manager_header().unwrap().packet_type;
     let msg_len = msg.batch_buf_len() as u64;
     let packet_count = msg.batch_len() as u64;
-    let latency_first_gateway = if is_latency_first {
+    let strict = peers.requires_real_relay(&msg, dst_peer_id);
+    let latency_first_gateway = if is_latency_first && !(strict && p2p_only) {
         peers
             .get_gateway_peer_id(dst_peer_id, policy.clone())
             .await
@@ -3601,7 +3650,11 @@ pub(crate) async fn send_msg_internal(
             return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
         }
         let msg = if let Some(peer) = peers.get_peer_by_id(dst_peer_id) {
-            match peer.try_send_msg(msg).await? {
+            let local_business = msg
+                .peer_manager_header()
+                .is_some_and(|h| peers.is_self(h.from_peer_id.get()))
+                && crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some();
+            match peer.try_send_msg(msg, local_business).await? {
                 None => return Ok(()),
                 Some(_) if p2p_only => {
                     return Err(Error::PeerNoConnectionError(dst_peer_id));
@@ -3611,6 +3664,17 @@ pub(crate) async fn send_msg_internal(
         } else {
             msg
         };
+        if strict {
+            if p2p_only
+                || peers
+                    .real_relay(dst_peer_id, policy.clone())
+                    .await
+                    .is_none()
+            {
+                return Err(Error::PeerNoConnectionError(dst_peer_id));
+            }
+            return relay_peer_map.send_msg(msg, dst_peer_id, policy).await;
+        }
         if peers.is_self(dst_peer_id) {
             peers.send_msg_directly(msg, dst_peer_id).await
         } else if foreign_network_client.has_next_hop(dst_peer_id) {

@@ -504,6 +504,12 @@ impl<H: ManagementHost> ApplicationClient<H> {
                 return Err("Cannot start another network while runtime state is unknown".into());
             }
         }
+        let mut config = config;
+        if source != PersistedConfigSource::Web {
+            self.restore_omitted_p2p(app.clone(), &mut config)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let toml = config.gen_config().map_err(|e| e.to_string())?;
         self.pre_run_network_instance_hook(app, &toml, source)
             .await?;
@@ -597,6 +603,10 @@ impl<H: ManagementHost> ApplicationClient<H> {
     pub async fn save_configuration(&self, app: &H, config: NetworkConfig) -> anyhow::Result<()> {
         let _operation = self.operations.lock().await;
         let id = Uuid::parse_str(config.instance_id())?;
+        let mut config = config;
+        self.restore_omitted_p2p(app.clone(), &mut config)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         // Editing a profile is not an instance start/stop operation.
         self.storage
             .save_config(app, id, config, PersistedConfigSource::User)

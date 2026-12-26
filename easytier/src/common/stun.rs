@@ -59,6 +59,7 @@ impl StunInfoProvider for MockStunInfoCollector {
             min_port: 100,
             max_port: 200,
             public_ip: vec!["127.0.0.1".to_owned(), "::1".to_owned()],
+            ..Default::default()
         }
     }
 
@@ -147,10 +148,10 @@ mod tests {
             .with_netns(Some(NetNamespace::new("instance-a")));
         let collector = runtime_stun_info_collector(context);
 
-        assert_eq!(
-            StunInfoProvider::get_stun_info(&collector),
-            StunInfo::default()
-        );
+        let status = StunInfoProvider::get_stun_info(&collector);
+        assert_eq!(status.udp_probe, Some(Default::default()));
+        assert_eq!(status.tcp_probe, Some(Default::default()));
+        assert_eq!(status.last_update_time, 0);
     }
 
     #[test]

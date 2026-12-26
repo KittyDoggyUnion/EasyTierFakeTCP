@@ -18,13 +18,14 @@ use crate::{
     proto::common::NatType,
 };
 
+use crate::connectivity::hole_punch::diagnostics::{Attempt, Reason};
 use crate::connectivity::hole_punch::policy::BackOff;
 
 use super::{
     BLACKLIST_TIMEOUT_SEC, UdpBothEasySymPunchClient, UdpHolePunchClientError,
     UdpHolePunchPeerSource, UdpHolePunchRuntime, UdpHolePunchSignaling, UdpHolePunchTransportSink,
     UdpNatType, UdpPunchClientMethod, UdpPunchSocket, UdpPunchTaskInfo, UdpSymToConePunchClient,
-    collect_udp_punch_tasks, punch_cone_to_cone, should_blacklist_signal_error,
+    punch_cone_to_cone, should_blacklist_signal_error,
 };
 
 #[derive(Clone, Default)]
@@ -145,7 +146,37 @@ where
         })
     }
 
+    async fn wait_for_turn(&self, backoff: &mut BackOff, task: UdpPunchTaskInfo) -> bool {
+        let local = self.peer_source.local_peer_id();
+        let other_first = local > task.dst_peer_id
+            && task.dst_nat_type.can_punch_hole_as_client(
+                task.my_nat_type,
+                task.dst_peer_id,
+                local,
+                self.peer_source
+                    .p2p_policy_flags()
+                    .disable_sym_hole_punching,
+            );
+        backoff
+            .wait_for_punch(
+                self.peer_source.as_ref(),
+                task.dst_peer_id,
+                "udp",
+                other_first,
+            )
+            .await
+            && !self.should_skip_blacklisted(task.dst_peer_id)
+    }
+
     fn should_skip_blacklisted(&self, peer_id: PeerId) -> bool {
+        if self
+            .peer_source
+            .p2p_policy_flags()
+            .disable_udp_hole_punching
+            || !self.peer_source.allow_punch(peer_id, "udp")
+        {
+            return true;
+        }
         if self.blacklist.contains(peer_id) {
             tracing::debug!(
                 dst_peer_id = peer_id,
@@ -174,9 +205,10 @@ where
         }
     }
 
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, attempt))]
     async fn handle_punch_result(
         &self,
+        attempt: Attempt,
         ret: Result<Option<UdpPunchSocket>, Error>,
         backoff: Option<&mut BackOff>,
         round: Option<&mut u32>,
@@ -196,28 +228,40 @@ where
 
         match ret {
             Ok(Some(socket)) => {
-                let (connected, requested_url) = socket.into_connected();
-                if let Err(err) = self
+                let target = attempt.peer();
+                let expected = self.runtime.enhanced_punch(target).then_some(target);
+                let (session, url) = socket.into_connected();
+                match self
                     .transport_sink
-                    .add_client_transport(connected, requested_url)
+                    .add_client_transport(expected, session, url)
                     .await
                 {
-                    tracing::warn!(?err, "upgrade or add UDP hole-punch transport failed");
-                    op(true);
-                    false
-                } else {
-                    tracing::info!(
-                        "hole punching transport admitted; awaiting liveness measurement"
-                    );
-                    true
+                    Ok(()) => {
+                        attempt.finish(Reason::Admitted);
+                        return true;
+                    }
+                    Err(err) => tracing::warn!(?err, "UDP candidate admission failed"),
                 }
+                attempt.finish(Reason::Failed);
+                op(true);
+                false
             }
             Ok(None) => {
+                attempt.finish(Reason::Failed);
                 tracing::info!("hole punching failed, no punched socket");
                 op(false);
                 false
             }
             Err(err) => {
+                use super::UdpHolePunchSignalError;
+                match err.downcast_ref::<UdpHolePunchSignalError>() {
+                    Some(UdpHolePunchSignalError::InvalidServiceKey) => {
+                        attempt.unavailable(BLACKLIST_TIMEOUT_SEC as i64)
+                    }
+                    Some(UdpHolePunchSignalError::Timeout) => attempt.finish(Reason::RpcTimeout),
+                    Some(_) => attempt.finish(Reason::RpcError),
+                    None => attempt.finish(Reason::Failed),
+                }
                 tracing::info!(?err, "hole punching failed");
                 op(true);
                 false
@@ -230,12 +274,14 @@ where
         let mut backoff = BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000]);
 
         loop {
-            backoff.sleep_for_next_backoff().await;
-
-            if self.should_skip_blacklisted(task_info.dst_peer_id) {
+            if !self.wait_for_turn(&mut backoff, task_info).await {
                 break;
             }
 
+            let attempt =
+                self.peer_source
+                    .punches()
+                    .attempt(task_info.dst_peer_id, "udp", "initiator");
             let ret = punch_cone_to_cone(
                 self.runtime.clone(),
                 self.signaling.clone(),
@@ -245,7 +291,7 @@ where
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(attempt, ret, Some(&mut backoff), None)
                 .await
             {
                 break;
@@ -263,13 +309,15 @@ where
         let mut port_idx = rand::random();
 
         loop {
-            backoff.sleep_for_next_backoff().await;
-
-            if self.should_skip_blacklisted(task_info.dst_peer_id) {
+            if !self.wait_for_turn(&mut backoff, task_info).await {
                 break;
             }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
+                let attempt =
+                    self.peer_source
+                        .punches()
+                        .attempt(task_info.dst_peer_id, "udp", "initiator");
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),
                     self.signaling.clone(),
@@ -277,7 +325,7 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self.handle_punch_result(attempt, ret, None, None).await {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -285,21 +333,34 @@ where
                 }
             }
 
+            let attempt =
+                self.peer_source
+                    .punches()
+                    .attempt(task_info.dst_peer_id, "udp", "initiator");
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 self.sym_to_cone_client
-                    .do_hole_punching(
+                    .punch_and_admit(
                         task_info.dst_peer_id,
                         round,
                         &mut port_idx,
                         task_info.my_nat_type,
+                        self.transport_sink.as_ref(),
                     )
                     .await
+            };
+            let ret = match ret {
+                Ok(super::client::SymPunchResult::Admitted) => {
+                    attempt.finish(Reason::Admitted);
+                    break;
+                }
+                Ok(super::client::SymPunchResult::Pending(socket)) => Ok(socket),
+                Err(err) => Err(err),
             };
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
-                .handle_punch_result(ret, Some(&mut backoff), Some(&mut round))
+                .handle_punch_result(attempt, ret, Some(&mut backoff), Some(&mut round))
                 .await
             {
                 break;
@@ -315,13 +376,15 @@ where
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
 
         loop {
-            backoff.sleep_for_next_backoff().await;
-
-            if self.should_skip_blacklisted(task_info.dst_peer_id) {
+            if !self.wait_for_turn(&mut backoff, task_info).await {
                 break;
             }
 
             if self.try_cone_before_sym.load(Ordering::Relaxed) {
+                let attempt =
+                    self.peer_source
+                        .punches()
+                        .attempt(task_info.dst_peer_id, "udp", "initiator");
                 let ret = punch_cone_to_cone(
                     self.runtime.clone(),
                     self.signaling.clone(),
@@ -329,7 +392,7 @@ where
                 )
                 .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
-                if self.handle_punch_result(ret, None, None).await {
+                if self.handle_punch_result(attempt, ret, None, None).await {
                     break;
                 }
                 if self.should_skip_blacklisted(task_info.dst_peer_id) {
@@ -338,6 +401,10 @@ where
             }
 
             let mut is_busy = false;
+            let attempt =
+                self.peer_source
+                    .punches()
+                    .attempt(task_info.dst_peer_id, "udp", "initiator");
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
                 self.both_easy_sym_client
@@ -346,15 +413,25 @@ where
                         task_info.my_nat_type,
                         task_info.dst_nat_type,
                         &mut is_busy,
+                        self.transport_sink.as_ref(),
                     )
                     .await
+            };
+            let ret = match ret {
+                Ok(super::client::SymPunchResult::Admitted) => {
+                    attempt.finish(Reason::Admitted);
+                    break;
+                }
+                Ok(super::client::SymPunchResult::Pending(socket)) => Ok(socket),
+                Err(err) => Err(err),
             };
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if is_busy {
+                attempt.finish(Reason::Retry);
                 backoff.rollback();
             } else if self
-                .handle_punch_result(ret, Some(&mut backoff), None)
+                .handle_punch_result(attempt, ret, Some(&mut backoff), None)
                 .await
             {
                 break;
@@ -405,19 +482,31 @@ where
             data.sym_to_cone_client.clear_udp_array().await;
         }
 
-        if my_nat_type.is_open() {
-            return Vec::new();
-        }
-
         data.blacklist.cleanup();
 
         let my_peer_id = data.peer_source.local_peer_id();
         let policy = data.peer_source.p2p_policy_flags();
-        let candidates = data.peer_source.candidates().await;
-        let peers_to_connect =
-            collect_udp_punch_tasks(my_peer_id, my_nat_type, policy, candidates, |peer_id| {
-                data.blacklist.contains(peer_id)
-            });
+        let mut candidates = data.peer_source.candidates().await;
+        let book = data.peer_source.punches();
+        book.retain(candidates.iter().map(|c| c.peer_id));
+        candidates.retain_mut(|candidate| {
+            let id = candidate.peer_id;
+            if policy.disable_udp_hole_punching || !data.peer_source.allow_punch(id, "udp") {
+                return false;
+            }
+            candidate.has_direct_connection =
+                data.peer_source
+                    .already_direct(id, "udp", candidate.has_direct_connection);
+            true
+        });
+        let peers_to_connect = super::task::collect_with_observations(
+            my_peer_id,
+            my_nat_type,
+            policy,
+            candidates,
+            |peer_id| data.blacklist.contains(peer_id),
+            book,
+        );
         for task in &peers_to_connect {
             tracing::info!(
                 peer_id = task.dst_peer_id,
@@ -442,12 +531,35 @@ where
         let punch_method = item
             .my_nat_type
             .get_punch_hole_method(item.dst_nat_type, disable_sym_hole_punching);
-        match punch_method {
-            UdpPunchClientMethod::ConeToCone => tokio::spawn(data.cone_to_cone(item)),
-            UdpPunchClientMethod::SymToCone => tokio::spawn(data.sym_to_cone(item)),
-            UdpPunchClientMethod::EasySymToEasySym => tokio::spawn(data.both_easy_sym(item)),
-            _ => unreachable!(),
-        }
+        let source = data.peer_source.clone();
+        let mut changed = super::super::diagnostics::PunchPolicy::changes(source.policies());
+        let id = item.dst_peer_id;
+        let before = source.enhanced_udp_punch(id);
+        tokio::spawn(async move {
+            let work = async move {
+                match punch_method {
+                    UdpPunchClientMethod::ConeToCone => data.cone_to_cone(item).await,
+                    UdpPunchClientMethod::SymToCone => data.sym_to_cone(item).await,
+                    UdpPunchClientMethod::EasySymToEasySym => data.both_easy_sym(item).await,
+                    _ => unreachable!(),
+                }
+            };
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    biased;
+                    event = changed.changed() => {
+                        let flags = source.p2p_policy_flags();
+                        if event.is_err() || !source.allow_punch(id, "udp") || flags.disable_udp_hole_punching
+                            || before != source.enhanced_udp_punch(id)
+                            || flags.disable_sym_hole_punching != disable_sym_hole_punching {
+                            return Ok(());
+                        }
+                    }
+                    result = &mut work => return result,
+                }
+            }
+        })
     }
 
     async fn all_task_done(&self) {

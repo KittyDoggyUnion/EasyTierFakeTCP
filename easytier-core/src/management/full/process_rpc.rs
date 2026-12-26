@@ -56,6 +56,112 @@ pub trait InstanceMutationHooks: Send + Sync + 'static {
 #[async_trait::async_trait]
 impl InstanceMutationHooks for () {}
 
+// Old Run requests cannot express either of these optional fields. This
+// merge happens while the instance mutation lock protects the prior form.
+fn preserve_omitted_connectivity(current: &TomlConfig, candidate: &TomlConfig) {
+    if current.get_network_identity().network_name != candidate.get_network_identity().network_name
+    {
+        return;
+    }
+    if candidate.get_direct_rules().is_none() {
+        candidate.set_direct_rules(current.get_direct_rules());
+    }
+    if candidate
+        .get_flags_patch()
+        .enable_enhanced_udp_punch
+        .is_none()
+        && let Some(value) = current.get_flags_patch().enable_enhanced_udp_punch
+    {
+        candidate.patch_flags(crate::proto::common::FlagsPatch {
+            enable_enhanced_udp_punch: Some(value),
+            ..Default::default()
+        });
+    }
+}
+
+// The GUI and direct Web editor use Run for a complete form. Recognize
+// preference-only changes so a live session need not be replaced.
+fn connection_patch(
+    current: &TomlConfig,
+    candidate: &TomlConfig,
+) -> Option<easytier_proto::api::config::InstanceConfigPatch> {
+    let normalize = |cfg: &TomlConfig| {
+        let snapshot = cfg.detached_snapshot();
+        snapshot.set_flags(snapshot.get_flags());
+        network_config_from_toml(&snapshot)
+    };
+    let mut old = normalize(current);
+    let mut new = normalize(candidate);
+    let mut patch = easytier_proto::api::config::InstanceConfigPatch::default();
+    let before = old.enable_enhanced_udp_punch.take().unwrap_or(true);
+    let after = new.enable_enhanced_udp_punch.take().unwrap_or(true);
+    if before != after {
+        patch.enable_enhanced_udp_punch = Some(after);
+    }
+    let before = old.direct_rules.take().unwrap_or_default();
+    let after = new.direct_rules.take().unwrap_or_default();
+    if before != after {
+        patch.direct_rules = Some(after);
+    }
+    (old == new && patch != Default::default()).then_some(patch)
+}
+
+#[cfg(test)]
+mod connection_patch_tests {
+    use super::*;
+
+    #[test]
+    fn older_direct_run_request_preserves_unmentioned_values_and_allows_explicit_reset() {
+        let old = TomlConfig::new_from_str(
+            r#"
+            [[direct_rules.rules]]
+            target = "550e8400-e29b-41d4-a716-446655440000"
+            mode = "only_udp"
+            [flags]
+            enable_enhanced_udp_punch = false
+        "#,
+        )
+        .unwrap();
+        let editor = TomlConfig::new_from_str("hostname = 'changed'").unwrap();
+        preserve_omitted_connectivity(&old, &editor);
+        assert_eq!(editor.get_direct_rules(), old.get_direct_rules());
+        assert_eq!(
+            editor.get_flags_patch().enable_enhanced_udp_punch,
+            Some(false)
+        );
+        let explicit =
+            TomlConfig::new_from_str("[flags]\nenable_enhanced_udp_punch = true").unwrap();
+        explicit.set_direct_rules(Some(Default::default()));
+        preserve_omitted_connectivity(&old, &explicit);
+        assert!(explicit.get_flags().enable_enhanced_udp_punch);
+        assert!(explicit.get_direct_rules().unwrap().rules.is_empty());
+    }
+
+    #[test]
+    fn direct_rules_hot_apply_only_to_an_otherwise_unchanged_form() {
+        let current = TomlConfig::default();
+        current.set_id(uuid::Uuid::new_v4());
+        let next = current.detached_snapshot();
+        next.set_direct_rules(Some(easytier_proto::common::DirectRules {
+            member_id: None,
+            rules: vec![easytier_proto::common::DirectRule {
+                target: uuid::Uuid::new_v4().to_string(),
+                mode: "only_udp".into(),
+            }],
+        }));
+        assert_eq!(
+            connection_patch(&current, &next).unwrap().direct_rules,
+            next.get_direct_rules()
+        );
+        assert_eq!(
+            connection_patch(&next, &current).unwrap().direct_rules,
+            Some(Default::default())
+        );
+        next.set_hostname(Some("different".into()));
+        assert!(connection_patch(&current, &next).is_none());
+    }
+}
+
 /// Host Adapter for configuration-file effects used by process management.
 #[async_trait::async_trait]
 pub trait ConfigFileStorage: Send + Sync + 'static {
@@ -124,6 +230,27 @@ where
             storage: self.storage.clone(),
             mutation_lock: self.mutation_lock.clone(),
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl<F, H> super::ConfigPatchPersistence for ProcessManagement<F>
+where
+    F: InstanceFactory<Instance = CoreInstance<H>, CreateContext = ()>,
+    F::Error: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static,
+    H: CoreInstanceHost,
+{
+    async fn persist(&self, id: uuid::Uuid, config: &TomlConfig) -> anyhow::Result<()> {
+        let control = self
+            .instances
+            .config_control(id)
+            .ok_or_else(|| anyhow::anyhow!("configuration control no longer available"))?;
+        crate::management::instance_rpc::persist_config_patch(
+            self.storage.as_ref(),
+            &control,
+            config,
+        )
+        .await
     }
 }
 
@@ -244,6 +371,9 @@ where
             }
             self.ensure_overwritable(instance_id, &control, remote_managed)
                 .await?;
+            if let Some(previous) = self.instances.config(instance_id) {
+                preserve_omitted_connectivity(&previous, &config);
+            }
             config.set_network_config_source(requested_source.or(existing_source));
             replacing = true;
             restore_instance = self
@@ -270,6 +400,30 @@ where
         if replacing {
             self.ensure_overwritable(instance_id, &control, remote_managed)
                 .await?;
+        }
+
+        if replacing
+            && let Some(instance) = self.instances.instance(instance_id)
+            && instance.state() == crate::instance::CoreInstanceState::Running
+            && let Some(current) = instance.toml_config()
+            && let Some(patch) = connection_patch(&current, &config)
+        {
+            let expected = config.get_direct_rules().unwrap_or_default();
+            super::apply_config_patch(&instance, patch, Some(self)).await?;
+            let (rules, enhanced) = instance.active_p2p_config();
+            anyhow::ensure!(
+                enhanced == config.get_flags().enable_enhanced_udp_punch,
+                "enhanced UDP setting was not confirmed by the running instance"
+            );
+            anyhow::ensure!(
+                rules.unwrap_or_default() == expected,
+                "direct protocol preferences were not confirmed by the running instance"
+            );
+            self.hooks
+                .post_run_network_instance(&instance_id)
+                .await
+                .map_err(anyhow::Error::msg)?;
+            return Ok(instance_id);
         }
 
         let mut file_cleanup = None;

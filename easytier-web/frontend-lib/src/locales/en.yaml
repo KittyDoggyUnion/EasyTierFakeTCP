@@ -260,6 +260,12 @@ disable_encryption_help: Disable encryption for peers communication. Encryption 
 disable_tcp_hole_punching: Disable TCP Hole Punching
 disable_tcp_hole_punching_help: Disable tcp hole punching
 
+enable_enhanced_udp_punch: Enhanced UDP hole punching
+enable_enhanced_udp_punch_help: Enabled by default. Tries egress samples and multiple candidates only when UDP punching is allowed. Turn off to use the original procedure. Active flows stay on their existing paths.
+enhanced_udp_inactive: Current node settings prevent enhanced UDP punching.
+enhanced_udp_pair: This pair restricts direct UDP and does not use the enhancement.
+enhanced_udp_unknown: Runtime support has not been confirmed. A saved preference does not imply activation.
+enhanced_udp_applied: The core has confirmed the enhanced UDP setting.
 disable_faketcp_hole_punching: Disable FakeTCP Hole Punching
 disable_faketcp_hole_punching_help: Disable faketcp hole punching
 
@@ -332,7 +338,78 @@ mapped_listeners_help: |
   Manually specify the public address of the listener, other nodes can use this address to connect to this node.
   e.g.: tcp://123.123.123.123:11223, can specify multiple.
 
+pair:
+  title: "Direct protocol by peer"
+  both: "Save once for both devices. Status reflects the last readback."
+  local: "Applies to outbound traffic and negotiation on this device."
+  scope: "Preferences allow fallback. Required protocols restrict direct paths for new flows. Existing relay policy and active flows are preserved."
+  readonly: "Managed centrally or not confirmed by this core."
+  auto: "Auto"
+  prefer_faketcp: "Prefer FakeTCP"
+  prefer_udp: "Prefer UDP"
+  prefer_tcp: "Prefer TCP"
+  only_faketcp: "FakeTCP only"
+  only_udp: "UDP only"
+  only_tcp: "TCP only"
+  offline: "Offline, pending"
+  applied: "Applied"
+  unconfirmed: "Unconfirmed"
+  pending: "Pending"
+  unsaved: "Not saved"
+  legacy: "Peer support unconfirmed"
+  disabled: "Local automatic punching is disabled for this protocol. This rule does not enable it."
+
 status:
+  punch_disabled: "Disabled locally"
+  punch_unsupported: "Unsupported on this node"
+  punch_excluded: "Excluded by the pair rule"
+  punch_policy: "P2P conditions not met"
+  punch_connected: "Already directly connected"
+  punch_local_unknown: "Local NAT unknown"
+  punch_remote_unknown: "Remote NAT unknown"
+  punch_symmetric: "Both TCP mappings symmetric — skipped"
+  punch_waiting: "Waiting for peer"
+  punch_ineligible: "NAT combination ineligible"
+  punch_retry: "Cooling down"
+  punch_scheduled: "Scheduled"
+  punch_probing: "Attempting"
+  punch_no_service: "Peer does not offer this service"
+  punch_rpc_timeout: "Coordination timed out"
+  punch_rpc_error: "Coordination failed"
+  punch_failed: "Attempt did not connect"
+  punch_admitted: "Connection admitted"
+  punch_disconnected: "Previously connected, now closed"
+  punch_cancelled: "Attempt cancelled"
+  punch_responding: "Peer requested coordination"
+  punch_preferred: "Trying preferred protocol first"
+  punch_conflict: "Conflicting required protocols"
+  punch_unavailable: "No eligible path"
+  punch_unmatched: "Member not uniquely matched"
+  punch_last: "Last attempt"
+  punch_decision: "Scheduling"
+  punch_until: "Retry after"
+  punch_initiator: "Initiator"
+  punch_responder: "Responder"
+  punch_missing: "No punch diagnostics available"
+  punch_details: "Connections and hole punching"
+  heartbeat_loss: "Heartbeat failure rate"
+  link_delta: "Delta"
+  link_total: "Totals"
+  link_multiple: "Multiple links — expand"
+  link_default: "Default"
+  link_none: "No direct connections"
+  link_note: "↑ Sent, ↓ received, including control traffic. Default is for new flows. Heartbeat failures do not measure game packet loss."
+  link_seconds: "s"
+  probe_none: "Not measured"
+  probe_history: "Historical"
+  probe_success: "Succeeded"
+  probe_timeout: "Timed out"
+  probe_unknown: "Inconclusive"
+  probe_pending: "Waiting for first result"
+  probe_missing: "Probe status unavailable"
+  probe_failed: "Failed"
+  probe_last: "Last success"
+  probe_note: "FakeTCP uses the TCP observation. Port preservation and Full Cone do not guarantee inbound reachability."
   overlay: Overlay
   overlay_peers: Overlay peers
   overlay_owner: Owner Peer ID

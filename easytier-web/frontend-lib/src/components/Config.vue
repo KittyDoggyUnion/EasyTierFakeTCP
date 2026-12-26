@@ -15,14 +15,20 @@ import {
 } from '../types/network'
 import { computed, ref, onMounted, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import DirectRules from './DirectRules.vue'
+import type { DirectTarget } from '../types/network'
 import AclManager from './acl/AclManager.vue'
 import type { DerpMapApi } from '../modules/api'
 import UrlListInput from './UrlListInput.vue'
 import { createVpnPortalConfig } from '../modules/vpnPortal'
 import type { VpnPortalClientConfig } from '../types/network'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   derpMapApi?: DerpMapApi
+  directTargets?: DirectTarget[]
+  managedTarget?: DirectTarget
+  p2pSupported?: boolean
+  enhancedUdpApplied?: boolean | null
   actionLabel?: string
   configInvalid?: boolean
   hostname?: string
@@ -32,7 +38,7 @@ const props = defineProps<{
   hideSecureMode?: boolean
   /// Central members save their clients through the configuration owner.
   editVpnPortalClients?: boolean
-}>()
+}>(), { p2pSupported: undefined, enhancedUdpApplied: undefined })
 
 defineEmits(['runNetwork'])
 
@@ -372,17 +378,27 @@ function removeVpnPortalClient(index: number) {
 
           <Panel :header="t('advanced_settings')" toggleable collapsed>
             <div class="flex flex-col gap-y-2">
+              <DirectRules :config="curNetwork" :targets="directTargets ?? []"
+                :current="managedTarget" :central="!!managedTarget" :supported="p2pSupported ?? directTargets != null" />
 
               <div class="flex flex-row gap-x-9 flex-wrap">
                 <div class="flex flex-col gap-2 basis-5/12 grow">
                   <label> {{ t('flags_switch') }} </label>
                   <div class="flex flex-row flex-wrap">
 
-                    <div class="basis-[20rem] flex items-center" v-for="flag in bool_flags">
+                    <div v-for="flag in bool_flags" :key="flag.field"
+                      class="basis-[20rem] flex items-center" :class="{ 'flex-wrap': flag.field === 'enable_enhanced_udp_punch' }">
                       <Checkbox :model-value="flagChecked(flag.field)" :input-id="flag.field" :binary="true"
+                        :disabled="flag.field === 'enable_enhanced_udp_punch' && p2pSupported === false"
                         @update:model-value="setFlag(flag.field, $event)" />
                       <label :for="flag.field" class="ml-2"> {{ t(flag.field) }} </label>
                       <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t(flag.help)"></span>
+                      <small v-if="flag.field === 'enable_enhanced_udp_punch'" class="basis-full ml-7 text-xs opacity-80 mt-1 mb-2">
+                        {{ curNetwork.disable_udp_hole_punching || (curNetwork.disable_p2p && !curNetwork.need_p2p)
+                          ? t('enhanced_udp_inactive')
+                          : enhancedUdpApplied === flagChecked(flag.field) ? t('enhanced_udp_applied')
+                          : enhancedUdpApplied == null ? t('enhanced_udp_unknown') : t('pair.unsaved') }}
+                      </small>
                     </div>
 
                   </div>

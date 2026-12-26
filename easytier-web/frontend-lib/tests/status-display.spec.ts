@@ -36,6 +36,21 @@ function peerRoutePairWithDefaultConn(conns: any[], defaultConnId: string) {
 }
 
 describe('status display helpers', () => {
+  it('does not pair the RTT of UDP with the heartbeat failure of FakeTCP', () => {
+    const links = [
+      { conn_id: 'slow', stats: { latency_us: 55000 }, loss_rate: 0.35 },
+      { conn_id: 'fast', stats: { latency_us: 17000 }, loss_rate: 0 },
+    ]
+    for (const order of [links, [...links].reverse()]) {
+      const pair = peerRoutePair(order)
+      expect([latencyMs(pair), lossRate(pair)]).toEqual(['', ''])
+      pair.peer.default_conn_id = 'slow'
+      expect([latencyMs(pair), lossRate(pair)]).toEqual(['55ms', '35%'])
+      pair.peer.default_conn_id = 'fast'
+      expect([latencyMs(pair), lossRate(pair)]).toEqual(['17ms', '0%'])
+    }
+  })
+
   it('does not render missing IP values as zero addresses', () => {
     expect(ipv4ToString(undefined)).toBe('')
     expect(ipv4ToString(null)).toBe('')
@@ -54,7 +69,9 @@ describe('status display helpers', () => {
       { conn_id: 'missing', stats: {} },
       { conn_id: 'valid', stats: { latency_us: '2500' } },
       { conn_id: 'invalid', stats: { latency_us: 'unknown' } },
-    ]))).toBe('3ms')
+    ]))).toBe('')
+    expect(latencyMs(peerRoutePair([{ conn_id: 'valid', stats: { latency_us: '2500' } }]))).toBe('3ms')
+    expect(latencyMs(peerRoutePair([{ conn_id: 'cold', stats: { latency_us: '0' } }]))).toBe('')
     expect(latencyMs(peerRoutePair([
       { conn_id: 'missing', stats: {} },
       { conn_id: 'invalid', stats: { latency_us: 'unknown' } },
@@ -63,19 +80,22 @@ describe('status display helpers', () => {
     expect(lossRate(peerRoutePair([
       { conn_id: 'valid', loss_rate: '0.25' },
       { conn_id: 'invalid', loss_rate: 'unknown' },
-    ]))).toBe('25%')
+    ]))).toBe('')
+    expect(lossRate(peerRoutePair([{ conn_id: 'valid', loss_rate: '0.25' }]))).toBe('25%')
     expect(lossRate(peerRoutePair([
       { conn_id: 'invalid', loss_rate: 'unknown' },
     ]))).toBe('')
   })
 
-  it('renders omitted protobuf loss as zero only for an existing connection', () => {
-    expect(lossRate(peerRoutePair([{ conn_id: 'zero' }]))).toBe('0%')
+  it('requires evidence of a sample before treating an omitted rate as zero', () => {
+    expect(lossRate(peerRoutePair([{ conn_id: 'old' }]))).toBe('')
+    expect(lossRate(peerRoutePair([{ conn_id: 'unmeasured', has_loss_samples: false, loss_rate: 0 }]))).toBe('')
+    expect(lossRate(peerRoutePair([{ conn_id: 'zero', has_loss_samples: true }]))).toBe('0%')
     expect(lossRate(peerRoutePair([{ conn_id: 'zero', loss_rate: 0 }]))).toBe('0%')
     expect(lossRate(peerRoutePair([
       { conn_id: 'zero' },
       { conn_id: 'lossy', loss_rate: 0.7 },
-    ]))).toBe('0%')
+    ]))).toBe('')
     expect(lossRate(peerRoutePair([]))).toBe('')
     expect(lossRate({ route: {} } as any)).toBe('')
   })
@@ -91,12 +111,12 @@ describe('status display helpers', () => {
     expect(lossRate(peerRoutePairWithDefaultConn(conns, defaultConnId))).toBe('50%')
   })
 
-  it('keeps an omitted zero loss on the default connection', () => {
+  it('does not borrow another rate when the default has no sample flag', () => {
     const defaultConnId = '00000001-0002-0003-0004-000000000005'
     expect(lossRate(peerRoutePairWithDefaultConn([
       { conn_id: 'fallback', loss_rate: 0.25 },
       { conn_id: defaultConnId },
-    ], defaultConnId))).toBe('0%')
+    ], defaultConnId))).toBe('')
   })
 
   it.each([

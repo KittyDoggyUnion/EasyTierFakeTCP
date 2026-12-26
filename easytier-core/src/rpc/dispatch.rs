@@ -20,6 +20,7 @@ pub(crate) async fn dispatch_request(
     descriptor: RpcDescriptor,
     request: RpcRequest,
     tunnel_info: Option<TunnelInfo>,
+    source_peer_id: Option<u32>,
 ) -> Result<Bytes> {
     dispatch_payload(
         registry,
@@ -27,6 +28,7 @@ pub(crate) async fn dispatch_request(
         Bytes::from(request.request),
         Some(Duration::from_millis(request.timeout_ms as u64)),
         tunnel_info,
+        source_peer_id,
     )
     .await
 }
@@ -37,8 +39,10 @@ pub(crate) async fn dispatch_payload(
     raw_request: Bytes,
     timeout_duration: Option<Duration>,
     tunnel_info: Option<TunnelInfo>,
+    source_peer_id: Option<u32>,
 ) -> Result<Bytes> {
     let mut controller = BaseController::default();
+    controller.raw_data.lock().unwrap().source_peer_id = source_peer_id;
     controller.set_raw_input(raw_request.clone());
     controller.set_tunnel_info(tunnel_info);
     let call = registry.call_method(descriptor, controller.clone(), raw_request);

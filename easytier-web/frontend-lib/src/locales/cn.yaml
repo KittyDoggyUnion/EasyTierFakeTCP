@@ -261,6 +261,12 @@ disable_encryption_help: 禁用对等节点通信的加密。注意：默认启�
 disable_tcp_hole_punching: 禁用TCP打洞
 disable_tcp_hole_punching_help: 禁用TCP打洞功能
 
+enable_enhanced_udp_punch: 增强 UDP 打洞
+enable_enhanced_udp_punch_help: 默认开启。仅对允许的 UDP 打洞尝试使用出口样本和多个候选。关闭恢复原有流程，不影响正在传输的流。
+enhanced_udp_inactive: 当前节点的打洞设置优先，增强操作不生效。
+enhanced_udp_pair: 该设备对限制了 UDP 直连，增强操作对它不生效。
+enhanced_udp_unknown: 暂未确认当前内核支持，保存值不代表已生效。
+enhanced_udp_applied: 内核已确认增强 UDP 设置。
 disable_faketcp_hole_punching: 禁用FakeTCP打洞
 disable_faketcp_hole_punching_help: 禁用FakeTCP打洞功能
 
@@ -332,7 +338,78 @@ mapped_listeners_help: |
   手动指定监听器的公网地址，其他节点可以使用该地址连接到本节点。
   例如：tcp://123.123.123.123:11223，可以指定多个。
 
+pair:
+  title: "设备对直连协议"
+  both: "一次保存，同时为两端设置。标记显示上次读取到的状态。"
+  local: "只改变本机发起的连接和发包。"
+  scope: "优先模式允许其他协议兜底。「仅」限制新流的直连，仍可按现有策略中继。已在传输的流不主动切换。"
+  readonly: "由中央网络管理，或当前内核未确认支持。"
+  auto: "自动"
+  prefer_faketcp: "FakeTCP 优先"
+  prefer_udp: "UDP 优先"
+  prefer_tcp: "TCP 优先"
+  only_faketcp: "仅 FakeTCP"
+  only_udp: "仅 UDP"
+  only_tcp: "仅 TCP"
+  offline: "离线，待同步"
+  applied: "已应用"
+  unconfirmed: "未确认支持"
+  pending: "待同步"
+  unsaved: "尚未保存"
+  legacy: "对端未确认支持双向偏好"
+  disabled: "本机已禁用该协议的自动打洞，规则不会重新开启它。"
+
 status:
+  punch_disabled: "本机已禁用"
+  punch_unsupported: "本机未提供此协议"
+  punch_excluded: "设备对规则排除"
+  punch_policy: "当前 P2P 条件不允许"
+  punch_connected: "已有直连，跳过自动尝试"
+  punch_local_unknown: "本机分类未知"
+  punch_remote_unknown: "对端分类未知"
+  punch_symmetric: "两端 TCP 均为对称型，未尝试"
+  punch_waiting: "等待对端发起"
+  punch_ineligible: "当前 NAT 组合不适用"
+  punch_retry: "暂缓重试"
+  punch_scheduled: "等待发起"
+  punch_probing: "正在尝试"
+  punch_no_service: "对端未提供打洞服务"
+  punch_rpc_timeout: "协调超时"
+  punch_rpc_error: "协调失败"
+  punch_failed: "已尝试，未建连"
+  punch_admitted: "已接纳连接"
+  punch_disconnected: "已建立后断开"
+  punch_cancelled: "本次已取消"
+  punch_responding: "收到对端请求"
+  punch_preferred: "先尝试首选协议"
+  punch_conflict: "两端仅允许的协议冲突"
+  punch_unavailable: "无符合条件的路径"
+  punch_unmatched: "尚未匹配到唯一成员"
+  punch_last: "最近尝试"
+  punch_decision: "调度"
+  punch_until: "暂缓至"
+  punch_initiator: "发起方"
+  punch_responder: "接收方"
+  punch_missing: "未提供打洞诊断"
+  punch_details: "连接与打洞详情"
+  heartbeat_loss: "心跳探测失败率"
+  link_delta: "本次增量"
+  link_total: "累计"
+  link_multiple: "多连接，展开查看"
+  link_default: "默认"
+  link_none: "当前无直连"
+  link_note: "↑ 发送，↓ 接收，含控制包。默认连接用于新流。心跳失败率不能代表游戏丢包率。"
+  link_seconds: "秒"
+  probe_none: "未测得"
+  probe_history: "历史结果"
+  probe_success: "本次成功"
+  probe_timeout: "本次超时"
+  probe_unknown: "本次未知"
+  probe_pending: "等待首次结果"
+  probe_missing: "未提供分协议状态"
+  probe_failed: "本次失败"
+  probe_last: "上次成功"
+  probe_note: "FakeTCP 参考 TCP。端口保留或全锥型只表示探测时的映射，不能保证入站可达。"
   overlay: 逻辑中继
   overlay_peers: 逻辑中继节点
   overlay_owner: 所属设备 Peer ID

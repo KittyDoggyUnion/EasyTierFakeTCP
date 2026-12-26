@@ -24,7 +24,8 @@ pub struct UdpPunchTaskInfo {
     pub my_nat_type: UdpNatType,
 }
 
-pub fn collect_udp_punch_tasks<I, F>(
+#[cfg(test)]
+fn collect_udp_punch_tasks<I, F>(
     my_peer_id: PeerId,
     my_nat_type: UdpNatType,
     policy: P2pPolicyFlags,
@@ -35,10 +36,30 @@ where
     I: IntoIterator<Item = UdpPunchCandidate>,
     F: Fn(PeerId) -> bool,
 {
-    if my_nat_type.is_open() {
-        return Vec::new();
-    }
+    collect_with_observations(
+        my_peer_id,
+        my_nat_type,
+        policy,
+        candidates,
+        is_blacklisted,
+        &Default::default(),
+    )
+}
 
+use super::super::diagnostics::{PunchBook, Reason};
+
+pub(super) fn collect_with_observations<I, F>(
+    my_peer_id: PeerId,
+    my_nat_type: UdpNatType,
+    policy: P2pPolicyFlags,
+    candidates: I,
+    is_blacklisted: F,
+    book: &PunchBook,
+) -> Vec<UdpPunchTaskInfo>
+where
+    I: IntoIterator<Item = UdpPunchCandidate>,
+    F: Fn(PeerId) -> bool,
+{
     candidates
         .into_iter()
         .filter_map(|candidate| {
@@ -55,22 +76,38 @@ where
                 policy.disable_p2p,
                 policy.need_p2p,
             ) && candidate.has_recent_traffic;
-            if !static_allowed && !dynamic_allowed {
-                return None;
-            }
-
             let peer_id = candidate.peer_id;
-            if is_blacklisted(peer_id) || candidate.has_direct_connection {
+            if peer_id == my_peer_id {
                 return None;
             }
-
-            let peer_nat_type = candidate.udp_nat_type.into();
-            if !my_nat_type.can_punch_hole_as_client(
+            let peer_nat_type: UdpNatType = candidate.udp_nat_type.into();
+            let reason = if !static_allowed && !dynamic_allowed {
+                Reason::Policy
+            } else if is_blacklisted(peer_id) {
+                Reason::Retry
+            } else if candidate.has_direct_connection {
+                Reason::Connected
+            } else if my_nat_type.is_open() {
+                Reason::Waiting
+            } else if my_nat_type.can_punch_hole_as_client(
                 peer_nat_type,
                 my_peer_id,
                 peer_id,
                 policy.disable_sym_hole_punching,
             ) {
+                Reason::Scheduled
+            } else if peer_nat_type.can_punch_hole_as_client(
+                my_nat_type,
+                peer_id,
+                my_peer_id,
+                policy.disable_sym_hole_punching,
+            ) {
+                Reason::Waiting
+            } else {
+                Reason::Ineligible
+            };
+            book.decision(peer_id, "udp", reason);
+            if reason != Reason::Scheduled {
                 return None;
             }
 

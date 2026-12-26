@@ -5,8 +5,11 @@ import type { RemoteClient } from '../modules/api'
 import { useI18n } from 'vue-i18n';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ipv4InetToString, ipv4ToString, ipv6ToString } from '../modules/utils';
-import { latencyMs, lossRate, numericValue, peerConns, trafficCounters, trafficRate, udpNatTypeName, type TrafficCounters } from '../modules/statusDisplay';
+import { latencyMs, lossRate, numericValue, peerConns, trafficCounters, trafficRate, type TrafficCounters } from '../modules/statusDisplay';
 import { Badge, DataTable, Column, Tag, Chip, Button, Dialog, Timeline, Divider, Card, } from 'primevue';
+import PeerDetails from './PeerDetails.vue'
+import { connectionSamples, summaryConnection } from '../modules/statusDisplay'
+import NatStatus from './NatStatus.vue';
 import NetworkChart from './NetworkChart.vue';
 import VpnPortalDialog from './VpnPortalDialog.vue';
 
@@ -19,6 +22,23 @@ const props = defineProps<{
 const { t } = useI18n()
 
 const routes = computed(() => props.curNetworkInst?.detail?.peer_route_pairs ?? [])
+const expanded = ref<Record<string, boolean>>({})
+const sample = connectionSamples()
+const deltas = ref<ReturnType<typeof sample>>(new Map())
+watch([() => props.curNetworkInst?.instance_id, () => props.curNetworkInst?.detail], ([id, detail], [oldId]) => {
+  if (id !== oldId) expanded.value = {}
+  const peers = (detail?.peer_route_pairs ?? []).flatMap(p => p.peer ? [p.peer] : [])
+  deltas.value = sample(id ?? '', peers, numericValue(detail?.sampled_at_ms) ?? performance.now())
+  const present = new Set((detail?.peer_route_pairs ?? []).map(p => String(p.route?.peer_id)))
+  for (const key of Object.keys(expanded.value))
+    if (!present.has(key)) delete expanded.value[key]
+}, { immediate: true })
+function toggleDetails(pair: PeerRoutePair) {
+  const id = pair.route?.peer_id
+  if (id == null) return
+  if (expanded.value[id]) delete expanded.value[id]
+  else expanded.value[id] = true
+}
 const overlays = computed(() => new Map(routes.value
   .filter(pair => pair.route?.feature_flag?.overlay_owner_peer_id != null)
   .map(pair => [pair.route.peer_id, pair.route.feature_flag!.overlay_owner_peer_id!])))
@@ -225,20 +245,8 @@ const myNodeInfoChips = computed(() => {
     } as Chip)
   }
 
-  const udpNatType = udpNatTypeName(my_node_info.stun_info)
-  if (udpNatType) {
-    chips.push({
-      label: `UDP NAT Type: ${udpNatType}`,
-      icon: '',
-    } as Chip)
-  }
-
   return chips
 })
-
-function natType(info: PeerRoutePair): string {
-  return udpNatTypeName(info.route?.stun_info)
-}
 
 function isPublicServerRoute(info: PeerRoutePair): boolean {
   return info.route?.feature_flag?.is_public_server ?? false
@@ -375,6 +383,8 @@ function showEventLogs() {
               </div>
             </div>
 
+            <NatStatus v-if="myNodeInfo" local :info="myNodeInfo.stun_info" />
+
             <!-- 展开/收起节点详细信息的divider按钮 -->
             <div class="w-full">
               <Button @click="showNodeDetails = !showNodeDetails"
@@ -412,7 +422,21 @@ function showEventLogs() {
           </div>
         </template>
         <template #content>
-          <DataTable :value="peerRouteInfos" column-resize-mode="fit" table-class="w-full">
+          <DataTable class="peer-table" :value="peerRouteInfos" column-resize-mode="fit" table-class="w-full"
+            dataKey="route.peer_id" :expandedRows="expanded" @row-click="toggleDetails($event.data)">
+            <Column :header="t('status.punch_details')">
+              <template #body="{ data }">
+                <button v-if="data.route?.peer_id != null" type="button" :data-p2p-peer="data.route.peer_id"
+                  :aria-expanded="!!expanded[data.route.peer_id]" :aria-label="t('status.punch_details') + ' ' + data.route.hostname"
+                  class="cursor-pointer p-2" @click.stop="toggleDetails(data)">
+                  <i :class="expanded[data.route.peer_id] ? 'pi pi-chevron-down' : 'pi pi-chevron-right'" />
+                </button>
+              </template>
+            </Column>
+            <template #expansion="{ data }">
+              <PeerDetails :peer-id="data.route.peer_id" :links="data.peer" :deltas="deltas"
+                :diagnostics="curNetworkInst?.detail?.punch_diagnostics" />
+            </template>
             <Column :field="ipFormat" :header="t('virtual_ipv4')" />
             <Column :header="t('hostname')">
               <template #body="slotProps">
@@ -433,11 +457,16 @@ function showEventLogs() {
             </Column>
             <Column :field="routeCost" :header="t('route_cost')" />
             <Column :field="tunnelProto" :header="t('tunnel_proto')" />
-            <Column :field="latencyMs" :header="t('latency')" />
+            <Column :header="t('latency')">
+              <template #body="{ data }">{{ peerConns(data).filter(c => !c.is_closed).length > 1 && !summaryConnection(data.peer)
+                ? t('status.link_multiple') : latencyMs(data) || '—' }}</template>
+            </Column>
             <Column :field="txBytes" :header="t('upload_bytes')" />
             <Column :field="rxBytes" :header="t('download_bytes')" />
-            <Column :field="lossRate" :header="t('loss_rate')" />
-            <Column :field="natType" :header="t('nat_type')" />
+            <Column :field="lossRate" :header="t('status.heartbeat_loss')" />
+            <Column :header="t('nat_type')">
+              <template #body="{ data }"><NatStatus :info="data.route?.stun_info" /></template>
+            </Column>
             <Column :header="t('status.version')">
               <template #body="slotProps">
                 <span>{{ version(slotProps.data) }}</span>
@@ -461,6 +490,20 @@ function showEventLogs() {
 <style lang="postcss" scoped>
 .p-timeline :deep(.p-timeline-event-opposite) {
   @apply flex-none;
+}
+
+.peer-table {
+  container-type: inline-size;
+  min-width: 0;
+}
+
+/* The table can scroll for the existing columns. Keep the expanded
+   connection details readable within the visible part of a narrow table. */
+.peer-table :deep(.peer-details) {
+  box-sizing: border-box;
+  position: sticky;
+  inset-inline-start: 0;
+  width: min(100%, calc(100cqi - 2rem));
 }
 
 :deep(.p-datatable .p-datatable-column-title) {

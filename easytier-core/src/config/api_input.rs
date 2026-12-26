@@ -82,6 +82,7 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.disable_tcp_hole_punching = flags.disable_tcp_hole_punching;
     result.disable_faketcp_hole_punching = flags.disable_faketcp_hole_punching;
     result.disable_udp_hole_punching = flags.disable_udp_hole_punching;
+    result.enable_enhanced_udp_punch = flags.enable_enhanced_udp_punch;
     result.disable_upnp = flags.disable_upnp;
     result.disable_relay_data = flags.disable_relay_data;
     result.prefer_peer_relay = flags.prefer_peer_relay;
@@ -162,6 +163,9 @@ pub(crate) fn merge_network_config_toml(
         .context("failed to parse the generated TOML document")?;
 
     for (key, value) in original.iter() {
+        if key == "direct_rules" && config.direct_rules.is_some() {
+            continue;
+        }
         if key != "flags" && !FORM_MANAGED_TOML_FIELDS.contains(&key.as_str()) {
             generated.insert(key.clone(), value.clone());
         }
@@ -194,6 +198,9 @@ pub(crate) fn merge_network_config_toml(
     // The keys a config form owns are the flags it offers a control for, which
     // the schema declares with `(easytier.flag)`.
     for key in Flags::form() {
+        if *key == "enable_enhanced_udp_punch" && config.enable_enhanced_udp_punch.is_none() {
+            continue;
+        }
         if let Some(value) = generated_flags.get(*key) {
             merged_flags.insert((*key).to_owned(), value.clone());
         } else {
@@ -279,13 +286,20 @@ impl NetworkConfigExt for NetworkConfig {
         }
         let cfg = TomlConfigLoader::default();
         cfg.set_dns(self.dns.clone());
-        cfg.set_id(
-            self.instance_id
-                .clone()
-                .unwrap_or(uuid::Uuid::new_v4().to_string())
-                .parse()
-                .with_context(|| format!("failed to parse instance id: {:?}", self.instance_id))?,
-        );
+        if let Some(id) = &self.instance_id {
+            cfg.set_id(
+                id.parse()
+                    .with_context(|| format!("failed to parse instance id: {id:?}"))?,
+            );
+        } else {
+            // Allocate exactly as TOML does so a transient form cannot
+            // advertise a durable binding until the ID has been persisted.
+            cfg.get_id();
+        }
+        if let Some(rules) = self.direct_rules.as_ref() {
+            super::direct::validate_rules(rules, cfg.get_id())?;
+            cfg.set_direct_rules(Some(rules.clone()));
+        }
         cfg.set_hostname(self.hostname.clone());
         cfg.set_dhcp(self.dhcp.unwrap_or(self.dhcp_ipv4_cidr.is_some()));
         if cfg.get_dhcp()
@@ -573,6 +587,7 @@ impl NetworkConfigExt for NetworkConfig {
             disable_tcp_hole_punching: self.disable_tcp_hole_punching,
             disable_faketcp_hole_punching: self.disable_faketcp_hole_punching,
             disable_udp_hole_punching: self.disable_udp_hole_punching,
+            enable_enhanced_udp_punch: self.enable_enhanced_udp_punch,
             disable_upnp: self.disable_upnp,
             disable_relay_data: self.disable_relay_data,
             prefer_peer_relay: self.prefer_peer_relay,
@@ -596,6 +611,7 @@ impl NetworkConfigExt for NetworkConfig {
         };
 
         result.dns = config.get_dns();
+        result.direct_rules = config.get_direct_rules();
         result.instance_id = Some(config.get_id().to_string());
         if config.get_hostname() != default_config.get_hostname() {
             result.hostname = Some(config.get_hostname());
@@ -959,6 +975,108 @@ records = [
             networking_method: Some(NetworkingMethod::Standalone as i32),
             ..Default::default()
         }
+    }
+
+    #[cfg(feature = "browser-config")]
+    #[test]
+    fn browser_merge_keeps_p2p_values_when_old_forms_omit_them() {
+        let original = r#"
+            [[direct_rules.rules]]
+            target = "550e8400-e29b-41d4-a716-446655440000"
+            mode = "only_udp"
+            [flags]
+            enable_enhanced_udp_punch = false
+        "#;
+        let mut form = standalone_config();
+        let merge = |form: &NetworkConfig| {
+            let result = super::merge_network_config_toml(original, form).unwrap();
+            TomlConfigLoader::new_from_str(&result).unwrap()
+        };
+        let saved = merge(&form);
+        assert!(!saved.get_flags().enable_enhanced_udp_punch);
+        assert_eq!(saved.get_direct_rules().unwrap().rules.len(), 1);
+        form.enable_enhanced_udp_punch = Some(true);
+        form.direct_rules = Some(Default::default());
+        let cleared = merge(&form);
+        assert!(cleared.get_flags().enable_enhanced_udp_punch);
+        assert!(
+            cleared
+                .get_direct_rules()
+                .unwrap_or_default()
+                .rules
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_new_form_without_instance_id_is_not_a_stable_direct_target() {
+        let mut form = standalone_config();
+        let transient = form.gen_config().unwrap();
+        assert!(!transient.has_persistent_instance_id());
+        form.instance_id = Some(transient.get_id().to_string());
+        assert!(form.gen_config().unwrap().has_persistent_instance_id());
+    }
+
+    #[test]
+    fn enhanced_udp_distinguishes_omitted_from_explicit_off_through_toml_and_api() {
+        for configured in [None, Some(false), Some(true)] {
+            let mut api = standalone_config();
+            api.enable_enhanced_udp_punch = configured;
+            let cfg = api.gen_config().unwrap();
+            assert_eq!(
+                cfg.get_flags().enable_enhanced_udp_punch,
+                configured.unwrap_or(true)
+            );
+            let restored = TomlConfigLoader::new_from_str(&cfg.dump()).unwrap();
+            assert_eq!(
+                restored.get_flags().enable_enhanced_udp_punch,
+                configured.unwrap_or(true)
+            );
+            let reload = NetworkConfig::new_from_config(restored).unwrap();
+            assert_eq!(reload.enable_enhanced_udp_punch, configured);
+        }
+    }
+
+    #[test]
+    fn pair_rules_round_trip_without_hostnames_and_reject_conflicting_targets() {
+        use crate::proto::common::{DirectRule, DirectRules};
+        let target = "550e8400-e29b-41d4-a716-446655440000";
+        for mode in [
+            "prefer_faketcp",
+            "prefer_udp",
+            "prefer_tcp",
+            "only_faketcp",
+            "only_udp",
+            "only_tcp",
+        ] {
+            let rule = DirectRule {
+                target: target.into(),
+                mode: mode.into(),
+            };
+            let mut api = standalone_config();
+            api.direct_rules = Some(DirectRules {
+                member_id: None,
+                rules: vec![rule.clone()],
+            });
+            let toml = api.gen_config().unwrap().dump();
+            let cfg = TomlConfigLoader::new_from_str(&toml).unwrap();
+            assert_eq!(
+                NetworkConfig::new_from_config(cfg).unwrap().direct_rules,
+                api.direct_rules
+            );
+            api.direct_rules.as_mut().unwrap().rules.push(rule);
+            assert!(api.gen_config().is_err());
+        }
+        let mut api = standalone_config();
+        assert!(api.direct_rules.is_none());
+        api.direct_rules = Some(DirectRules {
+            member_id: None,
+            rules: vec![DirectRule {
+                target: "changing-hostname".into(),
+                mode: "only_udp".into(),
+            }],
+        });
+        assert!(api.gen_config().is_err());
     }
 
     #[test]

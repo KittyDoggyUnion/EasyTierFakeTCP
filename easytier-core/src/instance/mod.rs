@@ -918,6 +918,17 @@ where
         }))
     }
 
+    #[cfg(feature = "tcp-hole-punch")]
+    fn has_tcp_punch_transport(&self, name: &str) -> bool {
+        self.tcp_hole_punch
+            .as_ref()
+            .is_some_and(|tcp| tcp.has_transport(name))
+    }
+    #[cfg(not(feature = "tcp-hole-punch"))]
+    fn has_tcp_punch_transport(&self, _name: &str) -> bool {
+        false
+    }
+
     pub fn state(&self) -> CoreInstanceState {
         CoreInstanceState::from_u8(self.state.load(Ordering::Acquire))
     }

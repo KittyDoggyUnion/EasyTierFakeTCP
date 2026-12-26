@@ -3021,7 +3021,7 @@ async fn foreign_network_advertises_listeners_for_direct_connect(
             "client-net".to_owned(),
         );
         let listeners = rpc
-            .get_ip_list(BaseController::default(), GetIpListRequest {})
+            .get_ip_list(BaseController::default(), GetIpListRequest::default())
             .await
             .unwrap()
             .listeners

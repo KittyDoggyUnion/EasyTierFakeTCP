@@ -233,6 +233,8 @@ pub struct HostRoutingPolicy {
 /// One normalized peer configuration version submitted by a host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerRuntimeSnapshot {
+    #[serde(default)]
+    pub direct_rules: Option<crate::proto::common::DirectRules>,
     pub runtime: PeerRuntimeConfig,
     pub easytier_version: String,
     pub avoid_relay_data_preference: bool,
@@ -249,6 +251,7 @@ impl PeerRuntimeSnapshot {
     pub fn new(runtime: PeerRuntimeConfig, flags: Flags) -> Self {
         let avoid_relay_data_preference = runtime.feature_flags.avoid_relay_data;
         Self {
+            direct_rules: None,
             runtime,
             easytier_version: env!("CARGO_PKG_VERSION").to_owned(),
             avoid_relay_data_preference,

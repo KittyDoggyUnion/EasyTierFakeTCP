@@ -1,4 +1,4 @@
-import { NatType, type PeerRoutePair, type StunInfo } from '../types/network'
+import { NatType, type CommonUuid, type PeerRoutePair, type StunInfo } from '../types/network'
 
 const udpNatTypeStrMap: Record<NatType, string> = {
   [NatType.Unknown]: 'Unknown',
@@ -61,8 +61,8 @@ export function trafficRate(prev: TrafficCounters, cur: TrafficCounters, seconds
   return { tx: tx / seconds, rx: rx / seconds }
 }
 
-function defaultConnId(info: PeerRoutePair) {
-  const defaultConn = info.peer?.default_conn_id
+export function defaultConnId(defaultConn: CommonUuid | string | undefined) {
+  if (typeof defaultConn === 'string') return defaultConn || undefined
   if (!defaultConn)
     return undefined
 
@@ -81,49 +81,101 @@ function defaultConnId(info: PeerRoutePair) {
   return `${part1Hex}-${part2Hex.slice(0, 4)}-${part2Hex.slice(4, 8)}-${part3Hex.slice(0, 4)}-${part3Hex.slice(4, 8)}${part4Hex}`
 }
 
-function defaultConnFirst(info: PeerRoutePair) {
-  const conns = peerConns(info)
-  const connId = defaultConnId(info)
-  if (!connId)
-    return conns
+export interface TunnelRow {
+  conn_id: string
+  is_closed?: boolean
+  has_loss_samples?: boolean
+  loss_rate?: number | string
+  stats?: { latency_us?: number | string, rx_bytes?: number | string, tx_bytes?: number | string } | null
+  tunnel?: { tunnel_type?: string, remote_addr?: { url?: string }, resolved_remote_addr?: { url?: string } } | null
+}
 
-  const defaultConn = conns.find(conn => conn.conn_id === connId)
-  return defaultConn ? [defaultConn, ...conns.filter(conn => conn !== defaultConn)] : conns
+export interface PeerLinks {
+  peer_id: number
+  conns?: TunnelRow[]
+  default_conn_id?: CommonUuid | string
+}
+
+// RTT and loss must describe the very same live connection, irrespective of
+// iteration order. Multiple connections without a default have no summary.
+export function summaryConnection(peer?: PeerLinks) {
+  const live = peer?.conns?.filter(conn => !conn.is_closed) ?? []
+  const id = defaultConnId(peer?.default_conn_id)
+  return live.length === 1 ? live[0] : live.find(conn => conn.conn_id === id)
+}
+
+export function rttMs(link?: TunnelRow) {
+  const us = numericValue(link?.stats?.latency_us)
+  return us && us > 0 ? Math.ceil(us / 1000) : undefined
+}
+
+export function heartbeatLoss(link?: TunnelRow) {
+  if (!link || link.has_loss_samples === false)
+    return ''
+  // Older snapshots can omit both the sample flag and a default-valued rate.
+  const rate = numericValue(link.loss_rate ?? (link.has_loss_samples ? 0 : undefined))
+  return rate != null && rate >= 0 && rate <= 1 ? `${Math.round(rate * 1000) / 10}%` : ''
 }
 
 export function latencyMs(info: PeerRoutePair) {
-  const connId = defaultConnId(info)
-  let minLatencyUs: number | undefined
-
-  for (const conn of peerConns(info)) {
-    if (!conn.stats)
-      continue
-
-    const latencyUs = numericValue(conn.stats.latency_us)
-    if (latencyUs === undefined)
-      continue
-
-    if (connId === conn.conn_id)
-      return `${Math.ceil(latencyUs / 1000)}ms`
-
-    minLatencyUs = Math.min(minLatencyUs ?? latencyUs, latencyUs)
-  }
-
-  if (minLatencyUs === undefined)
-    return ''
-
-  return `${Math.ceil(minLatencyUs / 1000)}ms`
+  const latency = rttMs(summaryConnection(info.peer))
+  return latency ? `${latency}ms` : ''
 }
 
 export function lossRate(info: PeerRoutePair) {
-  for (const conn of defaultConnFirst(info)) {
-    const loss = numericValue(conn.loss_rate ?? 0)
-    if (loss === undefined)
-      continue
+  return heartbeatLoss(summaryConnection(info.peer))
+}
 
-    return `${Math.round(loss * 100)}%`
+export interface ConnectionDelta { tx: bigint, rx: bigint, elapsed: number }
+export function counterValue(value?: number | string) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+    return BigInt(value)
+  if (typeof value === 'string' && /^\d{1,20}$/.test(value))
+    return BigInt(value)
+}
+
+// Feed each fresh RPC response once, including missing frames. Keep only the
+// previous frame for this instance, never entire connection histories.
+export function connectionSamples() {
+  let previous = new Map<string, { tx: bigint, rx: bigint }>()
+  let scope = ''
+  let timestamp = 0
+  return (instance: string, peers: PeerLinks[], now: number) => {
+    const deltas = new Map<string, ConnectionDelta>()
+    if (scope === instance && now === timestamp) return deltas
+    const next = new Map<string, { tx: bigint, rx: bigint }>()
+    const elapsed = now - timestamp
+    for (const peer of peers) {
+      for (const link of peer.conns ?? []) {
+        if (link.is_closed || !link.stats || !link.conn_id) continue
+        const key = `${peer.peer_id}:${link.conn_id}`
+        const tx = counterValue(link.stats.tx_bytes)
+        const rx = counterValue(link.stats.rx_bytes)
+        if (tx == null || rx == null) continue
+        next.set(key, { tx, rx })
+        const prev = previous.get(key)
+        if (scope === instance && prev && Number.isFinite(elapsed) && elapsed > 0
+          && tx >= prev.tx && rx >= prev.rx) {
+          deltas.set(key, { tx: tx - prev.tx, rx: rx - prev.rx, elapsed })
+        }
+      }
+    }
+    previous = next
+    scope = instance
+    timestamp = now
+    return deltas
   }
+}
 
+export function outerFamily(link: TunnelRow) {
+  const tunnel = link.tunnel
+  const address = tunnel?.resolved_remote_addr?.url || tunnel?.remote_addr?.url
+  if (!address) return ''
+  try {
+    const host = new URL(address).hostname
+    if (host.startsWith('[')) return 'IPv6'
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return 'IPv4'
+  } catch { /* Some older transports do not have URL addresses. */ }
   return ''
 }
 

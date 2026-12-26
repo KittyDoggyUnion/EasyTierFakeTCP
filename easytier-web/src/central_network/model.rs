@@ -45,6 +45,25 @@ impl CentralNetworkIntent {
 
         self.members
             .retain(|member| !removed_member_ids.contains(&member.id));
+        for member in &mut self.members {
+            let Some(config) = member.config_override.as_mut() else {
+                continue;
+            };
+            let Some(pairs) = config.direct_rules.as_mut() else {
+                continue;
+            };
+            pairs.rules.retain(|r| {
+                !removed_members
+                    .iter()
+                    .any(|old| old.id.to_string() == r.target)
+            });
+            if pairs.rules.is_empty() {
+                config.direct_rules = None;
+                if *config == NetworkConfig::default() {
+                    member.config_override = None;
+                }
+            }
+        }
         self.credentials
             .retain(|credential| !removed_credential_ids.contains(credential.id.as_str()));
         let remaining_groups: HashSet<_> = self

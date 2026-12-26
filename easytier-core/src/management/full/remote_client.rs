@@ -144,6 +144,42 @@ where
             .map_err(RemoteClientError::RpcError)
     }
 
+    // Older forms do not send these optional fields. An explicit empty rules
+    // message, or an explicit false, must never be replaced with a saved value.
+    async fn restore_omitted_p2p(
+        &self,
+        identify: T,
+        form: &mut NetworkConfig,
+    ) -> Result<(), RemoteClientError<E>> {
+        if form.direct_rules.is_some() && form.enable_enhanced_udp_punch.is_some() {
+            return Ok(());
+        }
+        let Some(id) = form
+            .instance_id
+            .as_deref()
+            .and_then(|s| Uuid::parse_str(s).ok())
+        else {
+            return Ok(());
+        };
+        if let Some(row) = self
+            .get_storage()
+            .get_network_config(identify, &id.to_string())
+            .await
+            .map_err(RemoteClientError::PersistentError)?
+        {
+            let saved = row
+                .get_network_config()
+                .map_err(RemoteClientError::PersistentError)?;
+            if saved.network_name == form.network_name {
+                form.direct_rules = form.direct_rules.take().or(saved.direct_rules);
+                form.enable_enhanced_udp_punch = form
+                    .enable_enhanced_udp_punch
+                    .or(saved.enable_enhanced_udp_punch);
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_run_network_instance(
         &self,
         identify: T,
@@ -164,6 +200,9 @@ where
         let client = self
             .get_rpc_client(identify.clone())
             .ok_or(RemoteClientError::ClientNotFound)?;
+        let mut config = config;
+        self.restore_omitted_p2p(identify.clone(), &mut config)
+            .await?;
         let resp = client
             .run_network_instance(
                 BaseController::default(),
@@ -395,6 +434,9 @@ where
         config: NetworkConfig,
         source: ConfigSource,
     ) -> Result<(), RemoteClientError<E>> {
+        let mut config = config;
+        self.restore_omitted_p2p(identify.clone(), &mut config)
+            .await?;
         self.get_storage()
             .insert_or_update_user_network_config(identify.clone(), inst_id, config, source)
             .await
@@ -653,6 +695,43 @@ mod tests {
                 fail: self.patch_fails,
             }))
         }
+    }
+
+    #[tokio::test]
+    async fn older_editor_preserves_p2p_but_explicit_clear_and_network_change_do_not() {
+        let mut saved = saved_config();
+        saved.network_name = Some("independent-instance".into());
+        saved.enable_enhanced_udp_punch = Some(false);
+        saved.direct_rules = Some(easytier_proto::common::DirectRules {
+            rules: vec![easytier_proto::common::DirectRule {
+                target: Uuid::new_v4().to_string(),
+                mode: "only_udp".into(),
+            }],
+            ..Default::default()
+        });
+        let manager = ClientManager {
+            storage: Mutex::new(Some(SavedConfig(saved.clone(), ConfigSource::User))),
+            patch_fails: false,
+        };
+        let mut form = NetworkConfig {
+            instance_id: saved.instance_id.clone(),
+            network_name: saved.network_name.clone(),
+            hostname: Some("edited".into()),
+            ..Default::default()
+        };
+        let mut changed = form.clone();
+        changed.network_name = Some("different-overlay".into());
+        manager.restore_omitted_p2p((), &mut changed).await.unwrap();
+        assert_eq!(changed.direct_rules, None);
+        manager.restore_omitted_p2p((), &mut form).await.unwrap();
+        assert_eq!(form.direct_rules, saved.direct_rules);
+        assert_eq!(form.enable_enhanced_udp_punch, Some(false));
+        assert_eq!(form.hostname.as_deref(), Some("edited"));
+        form.direct_rules = Some(Default::default());
+        form.enable_enhanced_udp_punch = Some(true);
+        manager.restore_omitted_p2p((), &mut form).await.unwrap();
+        assert_eq!(form.direct_rules, Some(Default::default()));
+        assert_eq!(form.enable_enhanced_udp_punch, Some(true));
     }
 
     fn saved_config() -> NetworkConfig {

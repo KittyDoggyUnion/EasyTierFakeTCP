@@ -25,7 +25,7 @@ use crate::peers::{
     util::shrink_dashmap,
 };
 use crate::{
-    config::PeerId,
+    config::{PeerId, direct::DirectMode},
     foundation::small_map_shard_amount,
     packet::{FlowHash, ZCPacket},
     peers::error::Error,
@@ -67,6 +67,7 @@ pub struct Peer {
     shutdown_notifier: Arc<tokio::sync::Notify>,
 
     default_conn: Arc<ArcSwapOption<PeerConn>>,
+    cached_mode: AtomicCell<DirectMode>,
     default_conn_update_lock: Arc<Mutex<()>>,
     flow_bindings: Mutex<FlowBindings>,
     data_active: Arc<AtomicBool>,
@@ -185,6 +186,7 @@ impl Peer {
 
             shutdown_notifier,
             default_conn,
+            cached_mode: AtomicCell::new(DirectMode::Auto),
             default_conn_update_lock,
             flow_bindings,
             data_active,
@@ -230,6 +232,9 @@ impl Peer {
 
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
+        if conn.is_hole_punched() {
+            self.context.punch_admitted(&conn_info);
+        }
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
 
         let close_event_sender = self.close_event_sender.clone();
@@ -271,53 +276,118 @@ impl Peer {
         selected
     }
 
+    fn best_link(&self, mode: DirectMode) -> Option<ArcPeerConn> {
+        self.conns
+            .iter()
+            .filter(|c| !c.is_closed() && mode.permits(c.direct_protocol()))
+            .min_by_key(|c| {
+                (
+                    mode.target()
+                        .is_some_and(|name| c.direct_protocol() != Some(name)),
+                    conn_selection_key(c.value()),
+                )
+            })
+            .map(|conn| conn.value().clone())
+    }
+
+    pub(crate) fn has_protocol(&self, name: &str) -> bool {
+        self.conns
+            .iter()
+            .any(|c| !c.is_closed() && c.direct_protocol() == Some(name))
+    }
+
+    fn select_new_data_conn(&self, mode: DirectMode) -> Option<ArcPeerConn> {
+        if mode == DirectMode::Auto && self.cached_mode.load() == mode {
+            return self.select_conn();
+        }
+        // New decisions must notice preferred links which arrived after a
+        // fallback. Old bindings are looked up before reaching this point.
+        let _guard = self.default_conn_update_lock.lock();
+        let selected = self.best_link(mode);
+        self.default_conn.store(selected.clone());
+        self.cached_mode.store(mode);
+        selected
+    }
+
     fn select_flow_conn(&self, flow_hash: FlowHash) -> Option<ArcPeerConn> {
+        let mode = self.context.direct_mode(self.peer_node_id);
         let mut flows = self.flow_bindings.lock();
         let bucket = flows.bucket(flow_hash);
-        if let Some(binding) = flows.buckets.get_mut(&bucket)
-            && binding.last_active.elapsed() < FlowBindings::IDLE_TIMEOUT
-        {
-            let bound = self
-                .conns
-                .get(&binding.conn_id)
-                .map(|conn| conn.value().clone());
-            if let Some(conn) = bound.filter(|conn| !conn.is_closed()) {
-                binding.last_active = Instant::now();
-                drop(flows);
-                tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
-                    bucket, conn_id = ?conn.get_conn_id(), "reused flow binding");
+        let live = |binding: &mut super::peer_flow::FlowBinding| {
+            let conn = self.conns.get(&binding.conn_id)?.value().clone();
+            if binding.last_active.elapsed() >= FlowBindings::IDLE_TIMEOUT || conn.is_closed() {
+                return None;
+            }
+            binding.last_active = Instant::now();
+            Some(conn)
+        };
+        if let Some(binding) = flows.collisions.get_mut(&flow_hash) {
+            if let Some(conn) = live(binding) {
                 return Some(conn);
             }
+            flows.collisions.remove(&flow_hash);
         }
-        let Some(conn) = self.select_conn() else {
-            drop(flows);
-            tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
-                bucket, "no usable flow connection");
-            return None;
-        };
-        // A collision joins the bucket's active binding rather than evicting an
-        // existing flow. This bounds memory without migrating flows under load.
-        flows.bind(bucket, conn.get_conn_id(), Instant::now());
-        drop(flows);
-        tracing::trace!(target: "easytier_core::flow", ?flow_hash, peer_id = self.peer_node_id,
-            bucket, conn_id = ?conn.get_conn_id(), "created flow binding");
+        if let Some(binding) = flows.buckets.get_mut(&bucket) {
+            // Retain the legacy auto-to-auto sharing behavior. A new flow may
+            // never inherit an exempt, pre-policy binding in a forced mode.
+            if binding.flow == flow_hash
+                || (binding.mode == DirectMode::Auto && mode == DirectMode::Auto)
+            {
+                let shared = binding.flow != flow_hash;
+                let last_active = binding.last_active;
+                if let Some(conn) = live(binding) {
+                    if shared {
+                        // Remember both pre-policy flows by their complete identities.
+                        binding.last_active = last_active;
+                        flows.bind(bucket, flow_hash, mode, conn.get_conn_id());
+                    }
+                    return Some(conn);
+                }
+                flows.buckets.remove(&bucket);
+            } else if binding.last_active.elapsed() >= FlowBindings::IDLE_TIMEOUT {
+                flows.buckets.remove(&bucket);
+            }
+        }
+        let conn = self.select_new_data_conn(mode)?;
+        flows.bind(bucket, flow_hash, mode, conn.get_conn_id());
         Some(conn)
     }
 
     pub async fn send_msg(&self, msg: ZCPacket) -> Result<(), Error> {
-        match self.try_send_msg(msg).await? {
+        match self.try_send_msg(msg, false).await? {
             None => Ok(()),
             Some(_) => Err(Error::PeerNoConnectionError(self.peer_node_id)),
         }
     }
 
     /// Returns the unsent packet only when no usable connection can be selected.
-    pub(crate) async fn try_send_msg(&self, msg: ZCPacket) -> Result<Option<ZCPacket>, Error> {
+    pub(crate) async fn try_send_msg(
+        &self,
+        msg: ZCPacket,
+        local_business: bool,
+    ) -> Result<Option<ZCPacket>, Error> {
         if crate::peers::traffic_metrics::data_packet_payload_len(&msg).is_some() {
             self.data_active.store(true, Ordering::Relaxed);
         }
+        let mode = self.context.direct_mode(self.peer_node_id);
+        if mode != DirectMode::Auto && !local_business {
+            // Management and forwarding remain possible even when no
+            // eligible data link exists. Do not change the data default.
+            let Some(conn) = self.best_link(DirectMode::Auto) else {
+                return Ok(Some(msg));
+            };
+            conn.send_msg(msg).await?;
+            return Ok(None);
+        }
         if let Some(key) = msg.flow_hash {
             let Some(conn) = self.select_flow_conn(key) else {
+                return Ok(Some(msg));
+            };
+            conn.send_msg(msg).await?;
+            return Ok(None);
+        }
+        if local_business && (mode != DirectMode::Auto || self.cached_mode.load() != mode) {
+            let Some(conn) = self.select_new_data_conn(mode) else {
                 return Ok(Some(msg));
             };
             conn.send_msg(msg).await?;
@@ -403,6 +473,9 @@ impl Peer {
     }
 
     pub fn get_default_conn_id(&self) -> PeerConnId {
+        if self.cached_mode.load() != self.context.direct_mode(self.peer_node_id) {
+            return PeerConnId::default();
+        }
         self.default_conn
             .load()
             .as_ref()
@@ -458,6 +531,15 @@ mod tests {
         recv: PacketRecvChan,
         rtt: Option<u32>,
     ) -> (PeerConnId, PeerConn) {
+        add_protocol_connection(peer, recv, rtt, "ring").await
+    }
+
+    async fn add_protocol_connection(
+        peer: &Peer,
+        recv: PacketRecvChan,
+        rtt: Option<u32>,
+        name: &str,
+    ) -> (PeerConnId, PeerConn) {
         let (left, right) = create_ring_tunnel_pair();
         let sessions = Arc::new(PeerSessionStore::new());
         let context = Arc::new(NoopPeerContext::default());
@@ -473,6 +555,7 @@ mod tests {
         if let Some(rtt) = rtt {
             client.record_latency_for_test(rtt);
         }
+        client.label_tunnel_for_test(name);
         let id = client.get_conn_id();
         peer.add_peer_conn(client).await.unwrap();
         (id, server)
@@ -736,6 +819,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_rule_applies_to_new_flows_even_in_the_same_bucket() {
+        use crate::{
+            config::direct::DirectMode,
+            peers::context::{NetworkIdentity, PeerContext},
+        };
+        struct ModeContext(AtomicCell<DirectMode>);
+        impl PeerContext for ModeContext {
+            fn network_identity(&self) -> NetworkIdentity {
+                NetworkIdentity::default()
+            }
+            fn direct_mode(&self, _: PeerId) -> DirectMode {
+                self.0.load()
+            }
+        }
+        let (sender, _receiver) = create_packet_recv_chan();
+        let ctx = Arc::new(ModeContext(AtomicCell::new(DirectMode::Auto)));
+        let peer = Peer::new(2, sender.clone(), ctx.clone());
+        let (udp, _u) = add_protocol_connection(&peer, sender.clone(), Some(1000), "udp6").await;
+        let (fake, _f) =
+            add_protocol_connection(&peer, sender, Some(20000), "faketcp_windivert").await;
+        // By pigeonhole, these keys must include a three-way collision.
+        let (first, active, collision) = {
+            let flows = peer.flow_bindings.lock();
+            let mut seen = std::collections::HashMap::<_, Vec<_>>::new();
+            (1000..=1000 + 2 * FlowBindings::BUCKETS as u16)
+                .map(flow)
+                .find_map(|key| {
+                    let previous = seen.entry(flows.bucket(key)).or_default();
+                    if previous.len() == 2 {
+                        Some((previous[0], previous[1], key))
+                    } else {
+                        previous.push(key);
+                        None
+                    }
+                })
+                .unwrap()
+        };
+        for key in [first, active] {
+            assert_eq!(peer.select_flow_conn(key).unwrap().get_conn_id(), udp);
+        }
+        ctx.0.store(DirectMode::Only("faketcp"));
+        assert_eq!(peer.select_flow_conn(active).unwrap().get_conn_id(), udp);
+        assert_eq!(
+            peer.select_flow_conn(collision).unwrap().get_conn_id(),
+            fake
+        );
+        assert_eq!(peer.select_flow_conn(first).unwrap().get_conn_id(), udp);
+        ctx.0.store(DirectMode::Only("tcp"));
+        assert!(peer.select_flow_conn(flow(0)).is_none());
+        assert_eq!(
+            peer.select_flow_conn(collision).unwrap().get_conn_id(),
+            fake
+        );
+        ctx.0.store(DirectMode::Prefer("faketcp"));
+        assert_eq!(peer.select_flow_conn(flow(0)).unwrap().get_conn_id(), fake);
+        ctx.0.store(DirectMode::Prefer("tcp"));
+        assert_eq!(peer.select_flow_conn(flow(700)).unwrap().get_conn_id(), udp);
+    }
+
+    #[tokio::test]
     async fn bucket_collisions_and_capacity_never_evict_an_active_binding() {
         let peer = new_peer();
         let (sender, _receiver) = create_packet_recv_chan();
@@ -746,7 +889,10 @@ mod tests {
                 old
             );
         }
-        assert!(peer.flow_bindings.lock().buckets.len() <= FlowBindings::BUCKETS);
+        {
+            let bindings = peer.flow_bindings.lock();
+            assert!(bindings.buckets.len() + bindings.collisions.len() <= FlowBindings::BUCKETS);
+        }
         let (_new, _new_server) = add_connection(&peer, sender, Some(1_000)).await;
         peer.default_conn.store(None);
         for port in 1..=u16::MAX {

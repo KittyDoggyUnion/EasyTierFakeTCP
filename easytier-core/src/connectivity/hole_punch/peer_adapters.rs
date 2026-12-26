@@ -27,8 +27,35 @@ use super::{
     udp::{UdpHolePunchPeerSource, UdpHolePunchRpcSource, UdpPunchCandidate},
 };
 
+impl super::diagnostics::PunchPolicy for crate::peers::direct_policy::PairPolicies {
+    fn mode(&self, peer: PeerId) -> crate::config::direct::DirectMode {
+        self.get(peer).mode
+    }
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes()
+    }
+}
+
+impl super::diagnostics::PunchSource for PeerManagerCore {
+    type Rules = crate::peers::direct_policy::PairPolicies;
+    fn punches(&self) -> &super::diagnostics::PunchBook {
+        &self.punch_book
+    }
+    fn policies(&self) -> &Self::Rules {
+        self.pair_policies()
+    }
+    fn has_protocol(&self, peer: PeerId, protocol: &str) -> bool {
+        self.get_peer_map()
+            .get_peer_by_id(peer)
+            .is_some_and(|p| p.has_protocol(protocol))
+    }
+}
+
 #[async_trait]
 impl UdpHolePunchPeerSource for PeerManagerCore {
+    fn enhanced_udp_punch(&self, id: PeerId) -> bool {
+        self.enhanced_udp_enabled() && self.pair_policies().get(id).mode.permits(Some("udp"))
+    }
     fn local_peer_id(&self) -> PeerId {
         PeerManagerCore::my_peer_id(self)
     }
@@ -97,6 +124,20 @@ impl UdpHolePunchRpcSource for PeerManagerCore {
 
 #[async_trait]
 impl HolePunchTunnelSink for PeerManagerCore {
+    async fn add_udp_client_tunnel(
+        &self,
+        tunnel: Box<dyn Tunnel>,
+        expected: Option<PeerId>,
+    ) -> anyhow::Result<()> {
+        self.add_client_tunnel_with_peer_id_hint(
+            tunnel,
+            PeerConnectionOrigin::UdpHolePunch,
+            expected,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn add_client_tunnel(
         &self,
         tunnel: Box<dyn Tunnel>,

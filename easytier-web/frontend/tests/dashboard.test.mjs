@@ -51,7 +51,7 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
     configure(state);
     const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, ...options });
     t.after(() => context.close());
-    await context.addInitScript(() => localStorage.setItem('lang', 'en'));
+    await context.addInitScript(lang => localStorage.setItem('lang', lang), state.lang ?? 'en');
     if (state.noRandomUUID) {
         await context.addInitScript(() => {
             // Remote HTTP exposes getRandomValues but not randomUUID.
@@ -110,7 +110,10 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             if (method === 'POST') payload.device_ids.forEach(device_id => state.members.push({ device_id, hostname: 'Added device', online: true }));
             result = { members: state.members, temporary_peers: state.temporaryPeers };
         } else if (/^\/networks\/[^/]+\/members\/[^/]+\/config$/.test(path)) {
-            if (method === 'PUT') state.memberConfig = payload.config;
+            if (method === 'PUT') {
+                state.memberConfig = payload.config;
+                state.editedDirectTargets = payload.edited_direct_targets;
+            }
             result = method === 'GET' ? state.memberConfig : state.members[0];
         } else if (/^\/networks\/[^/]+\/members\//.test(path)) {
             const member = state.members.find(m => m.device_id === path.split('/').at(-1));
@@ -121,7 +124,7 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
             result = { credentials: state.credentials };
         } else if (path.endsWith('/proxy-rpc')) {
             if (payload.method_name === 'list_route') result = { routes: state.nodeRoutes };
-            else if (payload.method_name === 'list_peer') result = { peer_infos: state.nodePeers };
+            else if (payload.method_name === 'list_peer') result = { peer_infos: state.nodePeers, local_stun: state.localStun, punch_diagnostics: state.punch };
             else if (payload.method_name === 'get_acl_stats') result = { acl_stats: { rules: state.nodeAclStats } };
             else if (payload.method_name === 'get_logger_config') result = state.loggerConfig;
             else if (payload.method_name === 'set_logger_config') state.loggerConfig = { level: ['DISABLED', 'ERROR', 'WARNING', 'INFO', 'DEBUG', 'TRACE'][payload.payload.level] };
@@ -806,6 +809,163 @@ test('logger levels decode protobuf responses, persist selections and translate 
     assert.deepEqual(await page.getByRole('option').allTextContents(), ['禁用', '错误', '警告', '信息', '调试', '跟踪']);
 });
 
+test('enhanced UDP defaults on, preserves explicit off, and respects disabled punching', async t => {
+    const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.networks[0].network_id = id(100);
+        state.members[0].enhanced_udp_punch_enabled = true;
+        state.memberConfig = { disable_udp_hole_punching: true };
+    });
+    const editor = async () => {
+        await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Edit Member' }).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByRole('tab', { name: 'Advanced Config' }).click();
+        await dialog.getByRole('button', { name: 'Advanced Settings', exact: true }).click();
+        return dialog;
+    };
+    const dialog = await editor();
+    const check = dialog.locator('#enable_enhanced_udp_punch');
+    await check.waitFor();
+    assert.equal(await check.count(), 1);
+    assert.equal(await check.isChecked(), true);
+    assert.ok(await dialog.getByText('Current node settings prevent enhanced UDP punching.').isVisible());
+    await dialog.locator('label[for="enable_enhanced_udp_punch"]').click();
+    assert.equal(await check.isChecked(), false);
+    if (screenshotDir) await check.locator('../..').screenshot({ path: `${screenshotDir}/udp-switch.png`, animations: 'disabled' });
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(state.memberConfig.enable_enhanced_udp_punch, false);
+    assert.equal(state.memberConfig.disable_udp_hole_punching, true);
+    await editor();
+    await check.waitFor();
+    assert.equal(await check.isChecked(), false);
+});
+
+test('peer protocol menu edits exactly one pair and an old node does not appear applied', async t => {
+    const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.networks[0].network_id = id(100);
+        state.members[0].direct_rules_applied = true;
+        state.members.push({ ...state.members[0], hostname: 'Build server', member_id: id(102), device_id: id(2), direct_rules_applied: null });
+        state.members.push({ ...state.members[0], hostname: 'Storage node', member_id: id(103), device_id: id(3), online: false, direct_rules_applied: null });
+    });
+    await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Edit Member' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('tab', { name: 'Advanced Config' }).click();
+    await dialog.getByRole('button', { name: 'Advanced Settings', exact: true }).click();
+    const pairs = dialog.locator('.direct-rules');
+    await pairs.waitFor();
+    assert.equal(await pairs.locator('select').count(), 2);
+    assert.match(await pairs.innerText(), /Unconfirmed/);
+    assert.match(await pairs.innerText(), /Offline, pending/);
+    const menu = pairs.getByRole('combobox', { name: /Build server/ });
+    assert.equal(await menu.locator('option').count(), 7);
+    await menu.selectOption('only_faketcp');
+    assert.equal(await pairs.getByRole('combobox', { name: /Storage node/ }).inputValue(), 'auto');
+    if (screenshotDir) await pairs.screenshot({ path: `${screenshotDir}/pair-preference.png`, animations: 'disabled' });
+    await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.deepEqual(state.memberConfig.direct_rules.rules, [{ target: id(102), mode: 'only_faketcp' }]);
+    assert.deepEqual(state.editedDirectTargets, [id(102)]);
+});
+
+test('unrelated edits omit both shared pair and UDP fields, explicit Auto still clears a pair', async t => {
+    const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.networks[0].network_id = id(100);
+        state.members.push({ ...state.members[0], hostname: 'Other peer', member_id: id(102), device_id: id(2) });
+        state.memberConfig = { enable_enhanced_udp_punch: false, direct_rules: { rules: [{ target: id(102), mode: 'only_udp' }] } };
+    });
+    const saved = structuredClone(state.memberConfig);
+    for (const clear of [false, true]) {
+        state.memberConfig = structuredClone(saved);
+        await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Edit Member' }).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByRole('tab', { name: 'Advanced Config' }).click();
+        await dialog.getByRole('button', { name: 'Advanced Settings', exact: true }).click();
+        const menu = dialog.locator('.direct-rules select');
+        assert.equal(await menu.inputValue(), 'only_udp');
+        if (clear) await menu.selectOption('auto');
+        await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+        await dialog.waitFor({ state: 'detached' });
+        assert.equal('enable_enhanced_udp_punch' in state.memberConfig, false);
+        assert.equal('direct_rules' in state.memberConfig, clear);
+        assert.deepEqual(state.editedDirectTargets, clear ? [id(102)] : undefined);
+        if (clear) assert.deepEqual(state.memberConfig.direct_rules.rules ?? [], []);
+    }
+});
+
+test('node detail distinguishes a past TCP result from a fresh UDP observation and recovery', async t => {
+    const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.lang = 'cn';
+        state.networks[0].network_id = id(100);
+        state.localStun = {
+            udp_nat_type: 5, tcp_nat_type: 'NoPAT', last_update_time: '1700000120',
+            udp_probe: { state: 'Success', last_success_type: 5, last_success_at: '1700000120' },
+            tcp_probe: { state: 'Timeout', last_success_type: 2, last_success_at: '1700000000' },
+        };
+        state.nodeRoutes = [{ peer_id: 2, hostname: 'Build server', cost: 2, next_hop_peer_id: 3,
+            stun_info: { udp_nat_type: 'FullCone', tcp_nat_type: 'Symmetric' } }];
+    });
+    await page.getByRole('button', { name: '节点详情' }).click();
+    const drawer = page.locator('.console-node-drawer');
+    const local = drawer.locator('[data-nat="local"]');
+    await local.getByText('本次超时').waitFor();
+    assert.match(await local.locator('[data-protocol="UDP"]').innerText(), /端口受限.+本次成功/s);
+    assert.match(await local.locator('[data-protocol="TCP"]').innerText(), /端口保留.+历史结果/s);
+    assert.equal(await local.locator('[data-protocol="TCP"] time').getAttribute('datetime'), '2023-11-14T22:13:20.000Z');
+    assert.equal(await drawer.locator('[data-nat="peer"] time').count(), 0);
+    if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/nat-initial.png`, animations: 'disabled' });
+
+    state.localStun.tcp_probe = { state: 2, last_success_type: 2, last_success_at: '1700000000' };
+    delete state.localStun.tcp_nat_type;
+    await local.getByText('本次未知').waitFor();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    assert.ok(await local.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/nat-inconclusive.png`, animations: 'disabled' });
+
+    state.localStun.tcp_nat_type = 'Symmetric';
+    state.localStun.tcp_probe = { state: 1, last_success_type: 6, last_success_at: '1700000180' };
+    await local.getByText('对称型', { exact: true }).waitFor();
+    assert.equal(await local.getByText('本次成功').count(), 2);
+    assert.equal(await local.getByText('历史结果').count(), 0);
+    if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/nat-recovered.png`, animations: 'disabled' });
+});
+
+test('node detail expands one peer with scheduling, traffic and relay-only evidence', async t => {
+    const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.lang = 'cn';
+        state.networks[0].network_id = id(100);
+        state.nodeRoutes = [{ peer_id: 2, hostname: 'Build server', cost: 1 }, { peer_id: 3, hostname: 'Storage node', cost: 2 }];
+        state.nodePeers = [{ peer_id: 2, default_conn_id: uuid(10), conns: [
+            { conn_id: id(10), tunnel: { tunnel_type: 'faketcp_linux_bpf', remote_addr: { url: 'faketcp://192.0.2.1:2100' } }, stats: { latency_us: 55000, tx_bytes: '10', rx_bytes: '20' }, loss_rate: 0.35 },
+            { conn_id: id(11), tunnel: { tunnel_type: 'udp', remote_addr: { url: 'udp://[2001:db8::1]:5100' } }, stats: { latency_us: 17000, tx_bytes: '711', rx_bytes: '200' }, has_loss_samples: true },
+        ] }];
+        state.punch = [
+            { peer_id: 2, protocol: 'udp', outcome: 'admitted', role: 'initiator' },
+            { peer_id: 2, protocol: 'faketcp', outcome: 'admitted', role: 'responder' },
+            { peer_id: 3, protocol: 'faketcp', decision: 'retry', outcome: 'no_service' },
+        ];
+    });
+    await page.getByRole('button', { name: '节点详情' }).click();
+    const drawer = page.locator('.console-node-drawer');
+    const peer = drawer.getByRole('button', { name: 'Build server' });
+    await peer.waitFor();
+    assert.equal(await drawer.locator('.peer-details').count(), 0);
+    await peer.press('Enter');
+    state.nodePeers[0].conns[0].stats.tx_bytes = '218';
+    const expanded = drawer.locator('.node-drawer-desktop-peers .peer-details');
+    await expanded.getByText('↑ 208 B', { exact: false }).waitFor();
+    assert.match(await expanded.innerText(), /55 ms.*35%/s);
+    assert.match(await expanded.innerText(), /IPv6.*17 ms.*0%/s);
+    if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/peer-links.png`, animations: 'disabled' });
+    await peer.click();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await drawer.getByRole('button', { name: 'Storage node' }).click();
+    const relay = drawer.locator('.node-drawer-mobile-peers .peer-details');
+    assert.match(await relay.innerText(), /当前无直连.*对端未提供打洞服务/s);
+    assert.ok(await relay.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/relay-reason.png`, animations: 'disabled' });
+});
+
 test('node detail groups populated peers, routes, connections and ACL stats', async t => {
     const { page } = await open(t, `/h/networks/${id(100)}`, { viewport: { width: 390, height: 844 }, colorScheme: 'dark' }, state => {
         state.networks[0].network_id = id(100);
@@ -831,7 +991,7 @@ test('node detail groups populated peers, routes, connections and ACL stats', as
     await drawer.locator('details').filter({ hasText: 'Routes' }).locator('summary').click();
     await drawer.getByText('10.110.95.2/24').first().waitFor();
     await drawer.locator('details').filter({ hasText: 'Connections' }).locator('summary').click();
-    await drawer.getByRole('cell', { name: '0.0%', exact: true }).waitFor();
+    assert.equal(await drawer.getByRole('cell', { name: '0.0%', exact: true }).count(), 0);
     await drawer.getByRole('cell', { name: '12.5%', exact: true }).waitFor();
     await drawer.locator('details').filter({ hasText: 'ACL Stats' }).locator('summary').click();
     await drawer.getByRole('cell', { name: 'Allow build server' }).waitFor();

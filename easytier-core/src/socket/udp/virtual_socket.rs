@@ -52,6 +52,12 @@ pub trait VirtualUdpSocket: Send + Sync + 'static {
 
     async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
 
+    /// True only when the host discarded this one oversized datagram. A
+    /// caller reading fixed-size control records can keep using the socket.
+    fn is_truncated_datagram(&self, _error: &std::io::Error) -> bool {
+        false
+    }
+
     async fn send_to_with_meta(
         &self,
         data: &[u8],

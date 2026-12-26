@@ -50,13 +50,22 @@ where
         .into_iter()
         .map(Into::into)
         .collect::<Vec<_>>();
+    let ids = routes
+        .iter()
+        .map(|route: &easytier_proto::api::instance::Route| route.peer_id)
+        .collect::<Vec<_>>();
     let peer_route_pairs = list_peer_route_pair(peers.clone(), routes.clone());
     let dev_name = instance
         .toml_config()
         .map(|config| config.get_flags().dev_name)
         .unwrap_or_default();
 
+    let (applied_direct_rules, enhanced) = instance.active_p2p_config();
     Ok(NetworkInstanceRunningInfo {
+        punch_diagnostics: instance.punch_diagnostics(&ids).await,
+        sampled_at_ms: crate::connectivity::hole_punch::diagnostics::sampled_at_ms(),
+        applied_direct_rules,
+        enhanced_udp_punch_enabled: Some(enhanced),
         dev_name,
         my_node_info: Some(MyNodeInfo {
             virtual_ipv4: node.ipv4_addr.map(Into::into),

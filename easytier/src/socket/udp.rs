@@ -85,6 +85,11 @@ impl VirtualUdpSocket for RuntimeUdpSocket {
         self.socket.recv_from(buf).await
     }
 
+    #[cfg(windows)]
+    fn is_truncated_datagram(&self, error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(windows::Win32::Networking::WinSock::WSAEMSGSIZE.0)
+    }
+
     async fn send_to_with_meta(
         &self,
         data: &[u8],

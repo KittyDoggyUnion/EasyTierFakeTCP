@@ -162,6 +162,8 @@ pub enum UdpHolePunchSignalError {
     Transport(String),
 }
 
+pub(super) const SYM_PUNCH_BUSY: &str = "sym punch lock is busy";
+
 pub fn should_blacklist_signal_error(error: &UdpHolePunchSignalError) -> bool {
     matches!(error, UdpHolePunchSignalError::InvalidServiceKey)
 }
@@ -231,6 +233,7 @@ pub trait UdpHolePunchInbound: Send + Sync {
 pub trait UdpHolePunchTransportSink: Send + Sync {
     async fn add_client_transport(
         &self,
+        expected: Option<crate::config::PeerId>,
         connected: ConnectedUdpSession,
         requested_url: url::Url,
     ) -> anyhow::Result<()>;
@@ -274,12 +277,13 @@ where
 {
     async fn add_client_transport(
         &self,
+        expected: Option<crate::config::PeerId>,
         connected: ConnectedUdpSession,
         requested_url: url::Url,
     ) -> anyhow::Result<()> {
         let tunnel = self.upgrade(connected, requested_url).await?;
         self.tunnel_sink
-            .add_client_tunnel(tunnel, PeerConnectionOrigin::UdpHolePunch)
+            .add_udp_client_tunnel(tunnel, expected)
             .await
     }
 
@@ -296,7 +300,8 @@ where
 }
 
 #[async_trait]
-pub trait UdpHolePunchPeerSource: Send + Sync {
+pub trait UdpHolePunchPeerSource: super::super::diagnostics::PunchSource + Send + Sync {
+    fn enhanced_udp_punch(&self, id: crate::config::PeerId) -> bool;
     fn local_peer_id(&self) -> crate::config::PeerId;
     fn p2p_policy_flags(&self) -> P2pPolicyFlags;
 
@@ -311,6 +316,10 @@ pub trait UdpHolePunchPeerSource: Send + Sync {
 
 #[async_trait]
 pub trait UdpHolePunchRuntime: Send + Sync + 'static {
+    // Read for each attempt, so a hot patch affects subsequent punches.
+    fn enhanced_punch(&self, _target: crate::config::PeerId) -> bool {
+        true
+    }
     type Socket: VirtualUdpSocket + 'static;
 
     fn socket_context(&self) -> SocketContext {
@@ -481,7 +490,9 @@ mod tests {
             ProtocolUdpHolePunchTransportSink::<(), _>::new(protocol.clone(), tunnel_sink.clone());
 
         let (client, client_url) = punched_socket(1000, 2000).into_connected();
-        sink.add_client_transport(client, client_url).await.unwrap();
+        sink.add_client_transport(None, client, client_url)
+            .await
+            .unwrap();
         let (server, server_url) = punched_socket(1001, 2001).into_connected();
         sink.add_server_transport(server, server_url).await.unwrap();
 

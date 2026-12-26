@@ -72,6 +72,8 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
     config.proxy_cidrs.clear();
     config.disable_relay_data = None;
     config.prefer_peer_relay = None;
+    config.direct_rules = None;
+    config.enable_enhanced_udp_punch = None;
     // VPN portal clients are diffed separately; the listener identity
     // (address and private key) decides between patch and recreate.
     config.vpn_portal_config = None;
@@ -355,6 +357,16 @@ fn web_source_runtime_patch(
                 });
             }
         }
+    }
+    if current.enable_enhanced_udp_punch.unwrap_or(true)
+        != desired.enable_enhanced_udp_punch.unwrap_or(true)
+    {
+        patch.enable_enhanced_udp_punch = Some(desired.enable_enhanced_udp_punch.unwrap_or(true));
+    }
+    if current.direct_rules.as_ref().cloned().unwrap_or_default()
+        != desired.direct_rules.as_ref().cloned().unwrap_or_default()
+    {
+        patch.direct_rules = Some(desired.direct_rules.clone().unwrap_or_default());
     }
     if current_base != desired_base {
         return Ok(None);
@@ -640,6 +652,16 @@ pub(super) fn prepare_web_source_runtime_reconcile_from_current(
     )?
     else {
         let mut run_config = desired_config;
+        // An authoritative full reconcile can clear fields even if another
+        // changed setting requires a complete Run instead of a patch.
+        if current_config.direct_rules.is_some() && run_config.direct_rules.is_none() {
+            run_config.direct_rules = Some(Default::default());
+        }
+        if current_config.enable_enhanced_udp_punch == Some(false)
+            && run_config.enable_enhanced_udp_punch.is_none()
+        {
+            run_config.enable_enhanced_udp_punch = Some(true);
+        }
         if run_config.hostname.is_none() {
             run_config.hostname = current_config.hostname.clone();
         }
@@ -1741,6 +1763,47 @@ mod tests {
             .expect("hot patch");
 
         assert_eq!(patch.disable_relay_data, Some(true));
+    }
+
+    #[test]
+    fn enhanced_udp_false_and_restore_default_are_incremental_and_read_back() {
+        let old = config_with_port_forwards(Vec::new());
+        let mut off = old.clone();
+        off.enable_enhanced_udp_punch = Some(false);
+        let disable = web_source_runtime_patch(&old, &off, true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(disable.enable_enhanced_udp_punch, Some(false));
+        let enable = web_source_runtime_patch(&off, &old, true, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(enable.enable_enhanced_udp_punch, Some(true));
+        assert!(ensure_runtime_config_converged(&old, &off, false, true).is_err());
+        ensure_runtime_config_converged(&off, &off, false, true).unwrap();
+    }
+
+    #[test]
+    fn pair_rules_apply_and_clear_without_restarting_running_networks() {
+        use easytier::proto::common::{DirectRule, DirectRules};
+        let current = config_with_port_forwards(Vec::new());
+        let mut desired = current.clone();
+        desired.direct_rules = Some(DirectRules {
+            member_id: None,
+            rules: vec![DirectRule {
+                target: uuid::Uuid::new_v4().to_string(),
+                mode: "prefer_tcp".into(),
+            }],
+        });
+        let add = web_source_runtime_patch(&current, &desired, true, true)
+            .unwrap()
+            .expect("no restart");
+        assert_eq!(add.direct_rules, desired.direct_rules);
+        assert!(ensure_runtime_config_converged(&current, &desired, false, true).is_err());
+        let clear = web_source_runtime_patch(&desired, &current, true, true)
+            .unwrap()
+            .expect("no restart");
+        assert_eq!(clear.direct_rules, Some(Default::default()));
+        ensure_runtime_config_converged(&desired, &desired, false, true).unwrap();
     }
 
     #[test]

@@ -172,6 +172,8 @@ where
                 transport_sink,
                 sym_punch_lock,
                 runtime,
+                peer_source.punches().clone(),
+                Arc::new(peer_source.policies().clone()),
             ),
             client,
             peer_source,
@@ -398,6 +400,9 @@ where
     P: UdpHolePunchPeerSource + 'static,
 {
     type Socket = HostUdpSocket<H>;
+    fn enhanced_punch(&self, target: crate::config::PeerId) -> bool {
+        self.peer_source.enhanced_udp_punch(target)
+    }
 
     fn socket_context(&self) -> SocketContext {
         self.socket_context.clone()

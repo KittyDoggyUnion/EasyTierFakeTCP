@@ -348,7 +348,7 @@ where
                 ) && data.peer_manager.has_recent_traffic(route.peer_id, now);
                 route.peer_id != my_peer_id
                     && (static_allowed || dynamic_allowed)
-                    && !data.peer_manager.has_directly_connected_conn(route.peer_id)
+                    && !data.peer_manager.has_requested_direct_conn(route.peer_id)
                     && !data.peer_blacklist.contains(&route.peer_id)
             })
             .map(|route| route.peer_id)
@@ -395,7 +395,18 @@ where
                 self.peer_manager.network_name().to_owned(),
             );
             let ip_list = match rpc_stub
-                .get_ip_list(BaseController::default(), GetIpListRequest {})
+                .get_ip_list(
+                    BaseController::default(),
+                    GetIpListRequest {
+                        required_protocol: self
+                            .peer_manager
+                            .pair_policies()
+                            .get(dst_peer_id)
+                            .mode
+                            .required_protocol()
+                            .map(str::to_owned),
+                    },
+                )
                 .await
             {
                 Ok(ip_list) => ip_list,
@@ -407,12 +418,15 @@ where
                 Err(error) => return Err(error.into()),
             };
 
+            self.peer_manager
+                .punch_book
+                .observe_requirement(dst_peer_id, ip_list.required_protocol.as_deref());
             tracing::info!(?ip_list, dst_peer_id, "got direct-connect IP list");
             let result = self
                 .try_direct_connect_with_ip_list(dst_peer_id, ip_list)
                 .await;
             tracing::info!(?result, dst_peer_id, "direct-connect attempt returned");
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.has_requested_direct_conn(dst_peer_id) {
                 return Ok(());
             }
         }
@@ -423,12 +437,24 @@ where
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> anyhow::Result<()> {
+        let mode = self.peer_manager.pair_policies().get(dst_peer_id).mode;
         let mut available_listeners = ip_list
             .listeners
             .clone()
             .into_iter()
             .map(Into::<Url>::into)
             .filter(|listener| listener.scheme() != "ring")
+            .filter(|listener| {
+                mode.permits(super::hole_punch::diagnostics::tunnel_protocol(
+                    listener.scheme(),
+                ))
+            })
+            .filter(|listener| {
+                mode.target().is_none_or(|first| {
+                    listener.scheme() == first
+                        || !self.peer_manager.get_peer_map().has_peer(dst_peer_id)
+                })
+            })
             .filter(|listener| {
                 mapped_listener_port(listener).is_some() && listener.host().is_some()
             })
@@ -442,7 +468,9 @@ where
         }
 
         available_listeners.sort_by_key(|listener| {
-            if listener.scheme() == self.options.default_protocol {
+            if mode.target() == Some(listener.scheme()) {
+                4
+            } else if listener.scheme() == self.options.default_protocol {
                 3
             } else if listener.scheme() == "udp" {
                 2
@@ -459,7 +487,7 @@ where
             .collect();
 
         while !available_listeners.is_empty() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.has_requested_direct_conn(dst_peer_id) {
                 return Ok(());
             }
 
@@ -501,7 +529,7 @@ where
             // Domains are fallback candidates because their eventual dial can
             // resolve to a different address than this observation.
             for listener in domain_listeners {
-                if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+                if self.peer_manager.has_requested_direct_conn(dst_peer_id) {
                     break;
                 }
                 let mut candidates = Vec::new();
@@ -516,7 +544,7 @@ where
                 );
             }
             let _ = tasks.join_all().await;
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.has_requested_direct_conn(dst_peer_id) {
                 return Ok(());
             }
         }
@@ -653,11 +681,11 @@ where
 
         let backoffs_ms = [1000i64, 2000, 4000];
         for attempt in 0..=backoffs_ms.len() {
-            if self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if self.peer_manager.has_requested_direct_conn(dst_peer_id) {
                 return Ok(());
             }
             let result = self.connect_to_url_once(dst_peer_id, &url).await;
-            if result.is_ok() || self.peer_manager.has_directly_connected_conn(dst_peer_id) {
+            if result.is_ok() || self.peer_manager.has_requested_direct_conn(dst_peer_id) {
                 return Ok(());
             }
             if attempt == backoffs_ms.len() {
@@ -679,6 +707,13 @@ where
 
     async fn connect_to_url_once(&self, dst_peer_id: PeerId, raw_url: &str) -> anyhow::Result<()> {
         let url = Url::parse(raw_url)?;
+        let mode = self.peer_manager.pair_policies().get(dst_peer_id).mode;
+        anyhow::ensure!(
+            mode.permits(super::hole_punch::diagnostics::tunnel_protocol(
+                url.scheme()
+            )),
+            "direct protocol excluded by this pair"
+        );
         let (peer_id, conn_id) = if url.scheme() == "udp" {
             match url.host() {
                 Some(Host::Ipv6(_)) => self.connect_public_ipv6(dst_peer_id, &url).await?,
@@ -1105,8 +1140,8 @@ where
 
     async fn get_ip_list(
         &self,
-        _: BaseController,
-        _: GetIpListRequest,
+        ctrl: BaseController,
+        request: GetIpListRequest,
     ) -> rpc_types::error::Result<GetIpListResponse> {
         let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
         let mut response = collect_address_observations(
@@ -1120,6 +1155,19 @@ where
                 .as_ref(),
         )
         .await;
+        if !self.foreign_network
+            && let (Some(manager), Some(id)) = (peer_manager.as_ref(), ctrl.source_peer_id())
+        {
+            manager
+                .punch_book
+                .observe_requirement(id, request.required_protocol.as_deref());
+            response.required_protocol = manager
+                .pair_policies()
+                .get(id)
+                .mode
+                .required_protocol()
+                .map(str::to_owned);
+        }
         response.listeners = self
             .host
             .mapped_listeners()

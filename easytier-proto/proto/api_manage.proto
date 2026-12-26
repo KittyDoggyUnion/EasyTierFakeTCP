@@ -117,6 +117,8 @@ message NetworkConfig {
   optional bool enable_udp_fec_kcp = 79;
   optional bool enable_udp_fec_quic = 80;
   optional bool disable_faketcp_hole_punching = 81;
+  common.DirectRules direct_rules = 82;
+  optional bool enable_enhanced_udp_punch = 83;
 }
 
 message ManagedCredentialConfig {
@@ -183,6 +185,10 @@ message NetworkInstanceRunningInfo {
   bool running = 7;
   optional string error_msg = 8;
   peer_rpc.RouteForeignNetworkSummary foreign_network_summary = 9;
+  repeated common.PunchDiagnostic punch_diagnostics = 10;
+  uint64 sampled_at_ms = 11;
+  common.DirectRules applied_direct_rules = 12;
+  optional bool enhanced_udp_punch_enabled = 13;
 }
 
 message NetworkInstanceRunningInfoMap {

@@ -66,7 +66,16 @@ pub enum TcpPunchTransport {
     FakeTcp,
 }
 
+use super::diagnostics::Reason;
+
 impl TcpPunchTransport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::FakeTcp => "faketcp",
+        }
+    }
+
     fn connect_purpose(self) -> TcpSocketPurpose {
         match self {
             Self::Tcp => TcpSocketPurpose::HolePunch,
@@ -103,7 +112,7 @@ pub struct TcpPunchCandidate {
 ///
 /// Implemented only by the sealed peer adapter in `super::peer_adapters`.
 #[async_trait]
-pub trait TcpHolePunchPeerSource: Send + Sync + 'static {
+pub trait TcpHolePunchPeerSource: super::diagnostics::PunchSource + Send + Sync + 'static {
     fn local_peer_id(&self) -> PeerId;
 
     fn p2p_policy_flags(&self) -> P2pPolicyFlags;
@@ -404,6 +413,7 @@ where
                     dst_peer_id,
                     "tcp hole punch initiator accepted and added server tunnel"
                 );
+                return Ok(());
             }
             Err(error) => {
                 tracing::error!(?error, "tcp hole punch accept error");
@@ -490,6 +500,8 @@ where
     socket_context: SocketContext,
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
     transport: TcpPunchTransport,
+    punches: super::diagnostics::PunchBook,
+    policies: Arc<dyn super::diagnostics::PunchPolicy>,
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
@@ -505,8 +517,12 @@ where
         socket_context: SocketContext,
         transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
         transport: TcpPunchTransport,
+        punches: super::diagnostics::PunchBook,
+        policies: Arc<dyn super::diagnostics::PunchPolicy>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            punches,
+            policies,
             host,
             stun,
             socket_context,
@@ -553,9 +569,19 @@ where
     #[tracing::instrument(skip(self), fields(a_mapped_addr = ?input.connector_mapped_addr, transport = ?self.transport), err)]
     async fn handle_exchange_mapped_addr(
         &self,
+        caller: Option<PeerId>,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
         let transport = self.transport;
+        if let Some(id) = caller {
+            if !self.policies.mode(id).permits(Some(transport.name())) {
+                self.punches
+                    .decision(id, transport.name(), Reason::Excluded);
+                return Err(anyhow::anyhow!("direct protocol excluded by this pair").into());
+            }
+            self.punches
+                .decision(id, transport.name(), Reason::Responding);
+        }
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch rpc received");
@@ -604,8 +630,9 @@ where
         if self.stopping.load(Ordering::Acquire) {
             return Err(rpc_types::error::Error::Shutdown);
         }
+        let attempt = caller.map(|id| self.punches.attempt(id, transport.name(), "responder"));
         tasks.spawn(async move {
-            let _ = try_connect_to_remote(
+            let result = try_connect_to_remote(
                 host,
                 transport_sink,
                 remote_mapped_addr,
@@ -616,6 +643,13 @@ where
                 5,
             )
             .await;
+            if let Some(attempt) = attempt {
+                attempt.finish(if result.is_ok() {
+                    Reason::Admitted
+                } else {
+                    Reason::Failed
+                });
+            }
         });
 
         Ok(TcpHolePunchResponse {
@@ -633,10 +667,11 @@ where
 
     async fn exchange_mapped_addr(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
-        self.handle_exchange_mapped_addr(input).await
+        self.handle_exchange_mapped_addr(controller.source_peer_id(), input)
+            .await
     }
 }
 
@@ -649,10 +684,11 @@ where
 
     async fn exchange_mapped_addr(
         &self,
-        _controller: Self::Controller,
+        controller: Self::Controller,
         input: TcpHolePunchRequest,
     ) -> rpc_types::error::Result<TcpHolePunchResponse> {
-        self.handle_exchange_mapped_addr(input).await
+        self.handle_exchange_mapped_addr(controller.source_peer_id(), input)
+            .await
     }
 }
 
@@ -675,13 +711,58 @@ where
     H: TcpHolePunchHost,
     P: TcpHolePunchPeerSource,
 {
-    async fn punch_as_initiator(self: Arc<Self>, dst_peer_id: PeerId) -> anyhow::Result<()> {
+    async fn punch_as_initiator(self: Arc<Self>, task: TcpPunchTask) -> anyhow::Result<()> {
         let mut backoff = BackOff::new(vec![1000, 1000, 4000, 8000]);
-
+        let dst_peer_id = task.destination;
         loop {
-            backoff.sleep_for_next_backoff().await;
-            if self.do_punch_as_initiator(dst_peer_id).await.is_ok() {
+            if !backoff
+                .wait_for_punch(
+                    self.peer_source.as_ref(),
+                    dst_peer_id,
+                    self.transport.name(),
+                    task.other_first,
+                )
+                .await
+            {
                 break;
+            }
+            let mut changes = super::diagnostics::PunchPolicy::changes(self.peer_source.policies());
+            if !self
+                .peer_source
+                .allow_punch(dst_peer_id, self.transport.name())
+            {
+                break;
+            }
+            let attempt =
+                self.peer_source
+                    .punches()
+                    .attempt(dst_peer_id, self.transport.name(), "initiator");
+            let operation = self.do_punch_as_initiator(dst_peer_id);
+            tokio::pin!(operation);
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    result = changes.changed() => {
+                        if result.is_err() || !self.peer_source.allow_punch(dst_peer_id, self.transport.name()) {
+                            return Ok(());
+                        }
+                    }
+                    result = &mut operation => break result,
+                }
+            };
+            match outcome {
+                Ok(reason) => {
+                    attempt.finish(reason);
+                    break;
+                }
+                Err(error) => match error.downcast_ref::<rpc_types::error::Error>() {
+                    Some(rpc_types::error::Error::InvalidServiceKey(_, _)) => {
+                        attempt.unavailable(BLACKLIST_TIMEOUT.as_secs() as i64)
+                    }
+                    Some(rpc_types::error::Error::Timeout(_)) => attempt.finish(Reason::RpcTimeout),
+                    Some(_) => attempt.finish(Reason::RpcError),
+                    None => attempt.finish(Reason::Failed),
+                },
             }
 
             if self.blacklist.contains(dst_peer_id) {
@@ -697,13 +778,16 @@ where
     }
 
     #[tracing::instrument(skip(self), fields(dst_peer_id, transport = ?self.transport), err)]
-    async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<()> {
+    async fn do_punch_as_initiator(&self, dst_peer_id: PeerId) -> anyhow::Result<Reason> {
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch initiator start");
         if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
-            tracing::debug!("tcp hole punch initiator skipped (symmetric)");
-            return Ok(());
+            return Ok(if local_nat_type == NatType::Unknown {
+                Reason::LocalUnknown
+            } else {
+                Reason::Waiting
+            });
         }
 
         let local_port =
@@ -775,7 +859,7 @@ where
                 ?transport,
                 "tcp hole punch initiator connected to remote mapped addr with simultaneous connection"
             );
-            return Ok(());
+            return Ok(Reason::Admitted);
         }
 
         tracing::debug!(
@@ -817,25 +901,27 @@ where
             dst_peer_id,
             "tcp hole punch initiator accepted and added server tunnel"
         );
-        Ok(())
+        Ok(Reason::Admitted)
     }
 
-    async fn collect_peers_need_task(&self) -> Vec<PeerId> {
+    async fn collect_peers_need_task(&self) -> Vec<TcpPunchTask> {
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
-        if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
-            tracing::trace!(
-                ?local_nat_type,
-                "tcp hole punch task collect skipped (symmetric)"
-            );
-            return Vec::new();
-        }
+        let book = self.peer_source.punches();
 
         self.blacklist.cleanup();
         let policy = self.peer_source.p2p_policy_flags();
         let local_peer_id = self.peer_source.local_peer_id();
         let mut peers_to_connect = Vec::new();
-        for candidate in self.peer_source.candidates().await {
+        let candidates = self.peer_source.candidates().await;
+        book.retain(candidates.iter().map(|c| c.peer_id));
+        for candidate in candidates {
+            let peer_id = candidate.peer_id;
+            if peer_id == local_peer_id
+                || !self.peer_source.allow_punch(peer_id, self.transport.name())
+            {
+                continue;
+            }
             let static_allowed = should_background_p2p_with_peer(
                 candidate.feature_flag.as_ref(),
                 false,
@@ -849,31 +935,32 @@ where
                 policy.disable_p2p,
                 policy.need_p2p,
             ) && candidate.has_recent_traffic;
-            if !static_allowed && !dynamic_allowed {
-                continue;
-            }
-
-            let peer_id = candidate.peer_id;
-            if peer_id == local_peer_id {
-                tracing::trace!(peer_id, "tcp hole punch task collect skip self");
-                continue;
-            }
-            if self.blacklist.contains(peer_id) {
-                tracing::debug!(peer_id, "tcp hole punch task collect skip blacklisted");
-                continue;
-            }
-            if candidate.has_direct_connection {
-                tracing::trace!(peer_id, "tcp hole punch task collect skip already has peer");
-                continue;
-            }
-
             let peer_nat_type = candidate.tcp_nat_type;
-            if peer_nat_type == NatType::Unknown {
-                tracing::debug!(
-                    peer_id,
-                    ?peer_nat_type,
-                    "tcp hole punch task collect skip peer unknown"
-                );
+            let reason = if !static_allowed && !dynamic_allowed {
+                Reason::Policy
+            } else if self.blacklist.contains(peer_id) {
+                Reason::Retry
+            } else if self.peer_source.already_direct(
+                peer_id,
+                self.transport.name(),
+                candidate.has_direct_connection,
+            ) {
+                Reason::Connected
+            } else if local_nat_type == NatType::Unknown {
+                Reason::LocalUnknown
+            } else if peer_nat_type == NatType::Unknown {
+                Reason::RemoteUnknown
+            } else if is_symmetric_tcp_nat(local_nat_type) {
+                if is_symmetric_tcp_nat(peer_nat_type) {
+                    Reason::Symmetric
+                } else {
+                    Reason::Waiting
+                }
+            } else {
+                Reason::Scheduled
+            };
+            book.decision(peer_id, self.transport.name(), reason);
+            if reason != Reason::Scheduled {
                 continue;
             }
 
@@ -884,10 +971,23 @@ where
                 ?peer_nat_type,
                 "tcp hole punch task collect add peer"
             );
-            peers_to_connect.push(peer_id);
+            peers_to_connect.push(TcpPunchTask {
+                destination: peer_id,
+                other_first: local_peer_id > peer_id
+                    && !is_symmetric_tcp_nat(peer_nat_type)
+                    && super::diagnostics::PunchPolicy::mode(self.peer_source.policies(), peer_id)
+                        .target()
+                        .is_some(),
+            });
         }
         peers_to_connect
     }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+struct TcpPunchTask {
+    destination: PeerId,
+    other_first: bool,
 }
 
 struct TcpHolePunchPeerTaskLauncher<H, P>(Arc<TcpHolePunchConnectorData<H, P>>)
@@ -911,19 +1011,16 @@ where
     H: TcpHolePunchHost,
     P: TcpHolePunchPeerSource,
 {
-    type CollectPeerItem = PeerId;
+    type CollectPeerItem = TcpPunchTask;
     type TaskRet = ();
 
-    async fn collect_peers_need_task(&self) -> Vec<PeerId> {
+    async fn collect_peers_need_task(&self) -> Vec<TcpPunchTask> {
         self.0.collect_peers_need_task().await
     }
 
-    async fn launch_task(
-        &self,
-        dst_peer_id: PeerId,
-    ) -> tokio::task::JoinHandle<anyhow::Result<()>> {
+    async fn launch_task(&self, task: TcpPunchTask) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let data = self.0.clone();
-        tokio::spawn(async move { data.punch_as_initiator(dst_peer_id).await })
+        tokio::spawn(async move { data.punch_as_initiator(task).await })
     }
 
     fn loop_interval_ms(&self) -> u64 {
@@ -954,6 +1051,12 @@ where
     H: TcpHolePunchHost,
     P: TcpHolePunchPeerSource + HolePunchTunnelSink + HolePunchRpcRegistry,
 {
+    pub(crate) fn has_transport(&self, name: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.server.transport.name() == name)
+    }
+
     pub fn new(
         peer_source: Arc<P>,
         host: Arc<H>,
@@ -986,6 +1089,8 @@ where
                     socket_context.clone(),
                     transport_sink.clone(),
                     transport,
+                    peer_source.punches().clone(),
+                    Arc::new(peer_source.policies().clone()),
                 );
                 let data = Arc::new(TcpHolePunchConnectorData {
                     host: host.clone(),

@@ -36,6 +36,8 @@ pub trait Controller: Send + Sync + Clone + 'static {
 
 #[derive(Debug)]
 pub struct BaseControllerRawData {
+    /// Source in the received RPC envelope. A scheduling hint, not an identity proof.
+    pub source_peer_id: Option<u32>,
     pub raw_input: Option<Bytes>,
     pub raw_output: Option<Bytes>,
 }
@@ -46,6 +48,12 @@ pub struct BaseController {
     pub trace_id: i32,
     pub raw_data: Arc<Mutex<BaseControllerRawData>>,
     pub tunnel_info: Option<TunnelInfo>,
+}
+
+impl BaseController {
+    pub fn source_peer_id(&self) -> Option<u32> {
+        self.raw_data.lock().unwrap().source_peer_id
+    }
 }
 
 impl Controller for BaseController {
@@ -96,6 +104,7 @@ impl Default for BaseController {
             timeout_ms: 5000,
             trace_id: 0,
             raw_data: Arc::new(Mutex::new(BaseControllerRawData {
+                source_peer_id: None,
                 raw_input: None,
                 raw_output: None,
             })),

@@ -46,6 +46,7 @@ message PeerConnInfo {
   peer_rpc.SecureAuthLevel secure_auth_level = 13;
   peer_rpc.PeerIdentityType peer_identity_type = 14;
   PeerConnFecStats fec = 15;
+  optional bool has_loss_samples = 16;
 }
 
 
@@ -61,6 +62,9 @@ message ListPeerRequest { InstanceIdentifier instance = 1; }
 message ListPeerResponse {
   repeated PeerInfo peer_infos = 1;
   NodeInfo my_info = 2;
+  common.StunInfo local_stun = 3;
+  repeated common.PunchDiagnostic punch_diagnostics = 4;
+  uint64 sampled_at_ms = 5;
 }
 
 message Route {
