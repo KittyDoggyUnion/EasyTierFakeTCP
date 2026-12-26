@@ -1,3 +1,42 @@
+# EasyTier FakeTCP · KittyDoggyUnion
+
+基于 [EasyTier v2.7.2](https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2) 的社区实验版。这个分支让两台设备可以自动尝试建立 FakeTCP 直连，也支持通过 IPv6 地址直接连接。我们还修复了握手、首包接收和多地址监听中的几个问题。
+
+**[下载 v2.7.2-kdu.1 预发布版](https://github.com/KittyDoggyUnion/EasyTierFakeTCP/releases/tag/v2.7.2-kdu.1)** · [查看源码改动](https://github.com/KittyDoggyUnion/EasyTierFakeTCP/commit/220639b7fd96e635e50693f2c3883b4fc2101bc1) · [上游中文说明](README_CN.md)
+
+发布页提供 Windows x64（GUI、Core、CLI）、Linux x64（Core、CLI）和独立的 Linux x64 Web 控制台。程序内仍显示 `2.7.2`，构建未经签名。下载后可用同页的 `SHA256SUMS.txt` 核对文件。
+
+## 相比官方 v2.7.2 改了什么？
+
+| 移植的上游提案 | 主要变化 |
+| --- | --- |
+| [#2243](https://github.com/EasyTier/EasyTier/pull/2243) · 序号与确认号 | 调整 FakeTCP 的 ACK 跟踪逻辑，避免按每个数据包的载荷长度推进确认号。 |
+| [#2256](https://github.com/EasyTier/EasyTier/pull/2256) · IPv6 | 支持 FakeTCP 通过 IPv6 监听和直连。启用 IPv6 时，绑定 IPv4 通配地址可能同时监听同端口的 `[::]`，请检查 IPv6 防火墙规则。 |
+| [#2973](https://github.com/EasyTier/EasyTier/pull/2973) · 自动打洞 | 增加独立的 FakeTCP 打洞开关。普通 TCP、UDP 和 FakeTCP 可以分别配置。 |
+
+### 本分支额外修复
+
+- **握手与首包**。打洞回退到监听时，提前为目标对端保留一帧数据，避免接收队列就绪前丢失握手消息。漏抓 TCP 握手时，可从首个有效 ACK 数据段恢复初始序号。
+- **多地址监听**。按网卡和本地地址分别缓存抓包栈，修复同一网卡第二个 IPv6 地址无法收包的问题，并避免重复监听同端口的 `[::]`。
+- **平台与构建**。调整 Windows WinDivert 回环发包优先级，补齐单独启用 `faketcp` 时需要的打洞组件。
+- **Web 控制台**。支持保存和下发独立开关，固定成员 IP 分配迁移的名称，避免跨平台构建产生不同的数据库迁移记录。
+
+## 怎么使用自动打洞？
+
+1. 两端安装支持 FakeTCP 自动打洞的版本，确保程序具备抓包权限。Windows 需要可用的 WinDivert 驱动。
+2. 在本版 GUI 或 Web 控制台的「高级设置 → 功能开关」中，保持「禁用 FakeTCP 打洞」**未勾选**。命令行传入 `--disable-faketcp-hole-punching true` 可关闭自动尝试，手工配置的 FakeTCP 节点仍然有效。
+3. 运行 `easytier-cli peer` 检查对端。连接方式为 `p2p` 且隧道列包含 `faketcp_windivert` 或 `faketcp_linux_bpf`，表示已建立相应的 FakeTCP 直连。多条隧道并存时，仅凭该列表无法判断某个应用实际走哪条。
+
+**为什么仍然显示 UDP？** 已有可用直连时，调度器会跳过该对端的打洞尝试。本分支保留上游选路策略，开启自动打洞不会强制切换现有链路。
+
+## 测试与限制
+
+已定向验证 Windows 回环、Linux 隔离环境下的 IPv4 双 NAT 打洞、IPv6 直连和多地址收发。尚未验证 IPv6 自动打洞，也未运行完整上游测试集。普通监听在抓包启动前错过的数据无法恢复，首包丢失或乱序也会影响序号推断。FakeTCP 没有普通 TCP 的可靠重传保证，无法保证降低丢包或改善运营商限速。
+
+---
+
+以下为上游 EasyTier 项目介绍，其中的下载链接指向官方版本。
+
 # EasyTier
 
 [![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
