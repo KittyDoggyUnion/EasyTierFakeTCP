@@ -2,12 +2,18 @@ mod binding;
 mod client;
 mod common;
 mod connector;
+#[cfg(test)] // CDE-LAB
+mod lab;
+mod paired;
 mod prediction;
 mod punch_listener;
 mod rpc;
 mod runtime;
+mod sequence;
 mod server;
 mod socket_array;
+#[cfg(test)] // CDE-LAB
+mod study;
 mod task;
 
 pub(crate) use binding::CoreUdpHolePunchService;
@@ -16,6 +22,7 @@ pub(crate) use client::{
 };
 pub(crate) use common::{BLACKLIST_TIMEOUT_SEC, UdpNatType, UdpPunchClientMethod};
 pub(crate) use connector::{UdpHolePunchConnector, UdpSymPunchLock};
+pub(crate) use paired::{advertised_version, mapped_ipv4};
 pub(crate) use punch_listener::{
     MAX_PUBLIC_UDP_HOLE_PUNCH_LISTENERS, ReusableUdpPunchListener, can_reuse_port_mapping_listener,
     can_reuse_public_listener, select_reusable_port_mapping_listener_idx,

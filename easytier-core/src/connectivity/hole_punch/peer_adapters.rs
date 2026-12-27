@@ -82,6 +82,7 @@ impl UdpHolePunchPeerSource for PeerManagerCore {
                 Some(UdpPunchCandidate {
                     peer_id: route.peer_id,
                     udp_nat_type,
+                    paired_ip: route.stun_info.as_ref().and_then(super::udp::mapped_ipv4),
                     feature_flag: route.feature_flag,
                     has_direct_connection: peer_map.has_peer(route.peer_id),
                     has_recent_traffic: self.has_recent_traffic(route.peer_id, now),

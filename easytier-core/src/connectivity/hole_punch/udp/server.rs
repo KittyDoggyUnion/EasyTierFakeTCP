@@ -898,7 +898,17 @@ where
         request: SendPunchPacketBothEasySym,
     ) -> anyhow::Result<SendPunchPacketBothEasySymResponse> {
         tracing::info!("send_punch_packet_both_easy_sym start");
+        #[cfg(test)] // CDE-LAB
+        let permit = super::lab::CALLER.try_with(Clone::clone).ok();
+        #[cfg(test)] // CDE-LAB
+        if let Some(p) = &permit {
+            anyhow::ensure!(
+                p.enabled(self.common.runtime.as_ref()),
+                "inactive trial caller"
+            );
+        }
         let busy_resp = Ok(SendPunchPacketBothEasySymResponse {
+            interleaved_port: None,
             is_busy: true,
             base_mapped_addr: None,
         });
@@ -909,13 +919,70 @@ where
             return busy_resp;
         }
 
-        let cur_mapped_addr = self
-            .common
-            .stun
-            .get_udp_port_mapping(0)
-            .await
-            .with_context(|| "failed to get udp port mapping")?;
-
+        let paired = if let Some(peer) = request.paired_peer {
+            let route = self
+                .common
+                .runtime
+                .paired_route(peer)
+                .await
+                .context("paired UDP requires a current, mutually enabled route")?;
+            anyhow::ensure!(
+                route.accepts(
+                    request.public_ip,
+                    request.dst_port_num,
+                    request.udp_socket_count,
+                    request.wait_time_ms
+                ),
+                "paired UDP caller, destination or budget mismatch"
+            );
+            Some(route)
+        } else {
+            None
+        };
+        let (cur_mapped_addr, interleaved_port) = if let Some(route) = paired
+            && route.kind == super::paired::Kind::Interleaved
+        {
+            // Leave room for the reply in the original two-second RPC.
+            let (anchor, choice) = super::paired::measured_target(
+                &self.common.runtime,
+                self.common.stun.as_ref(),
+                route,
+                Duration::from_millis(1500),
+            )
+            .await?
+            .context("no matching responder sequence")?;
+            (anchor, Some(u32::from(choice)))
+        } else {
+            (
+                self.common
+                    .stun
+                    .get_udp_port_mapping(0)
+                    .await
+                    .context("failed to get udp port mapping")?,
+                None,
+            )
+        };
+        if let Some(route) = paired {
+            anyhow::ensure!(
+                cur_mapped_addr.ip() == std::net::IpAddr::V4(route.local_ip)
+                    && cur_mapped_addr.port() >= 1024
+                    && self.common.runtime.paired_route(route.peer).await == Some(route),
+                "paired UDP route changed"
+            );
+            if let super::paired::Kind::Mixed(increasing) = route.kind {
+                anyhow::ensure!(
+                    super::sequence::regular(cur_mapped_addr, increasing).is_some(),
+                    "paired UDP port boundary"
+                );
+            }
+            tracing::debug!(
+                peer = route.peer,
+                tid = request.transaction_id,
+                ?cur_mapped_addr,
+                ?interleaved_port,
+                "paired UDP responder ready"
+            );
+        }
         tracing::info!("send_punch_packet_hard_sym start");
         let socket_count = request.udp_socket_count as usize;
         let transaction_id = request.transaction_id;
@@ -937,7 +1004,24 @@ where
             let mut punched = Vec::new();
             let start_time = Instant::now();
             let wait_time_ms = request.wait_time_ms.min(8000);
-            while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
+            'transmit: while start_time.elapsed() < Duration::from_millis(wait_time_ms as u64) {
+                if let Some(route) = paired
+                    && !common.runtime.paired_allowed(route.peer)
+                {
+                    tracing::debug!(
+                        peer = route.peer,
+                        transaction_id,
+                        "paired UDP responder cancelled"
+                    );
+                    break;
+                }
+                #[cfg(test)] // CDE-LAB
+                if let Some(p) = &permit
+                    && !p.enabled(common.runtime.as_ref())
+                {
+                    tracing::info!("CDE_U responder cancelled");
+                    break;
+                }
                 if let Err(e) = udp_array
                     .send_with_all(
                         &punch_packet,
@@ -979,6 +1063,19 @@ where
                 for listener in &listeners {
                     if listener.conn_count() > 0 {
                         tracing::info!(?listener.mapped_addr, "got punched listener");
+                        // Stop only the new paired sender, and only once a
+                        // live UDP connection exists for this exact peer.
+                        // Fall through to listener promotion and cleanup.
+                        if let Some(route) = paired
+                            && common.runtime.paired_connected(route.peer)
+                        {
+                            tracing::debug!(
+                                peer = route.peer,
+                                tid = transaction_id,
+                                "paired UDP responder complete"
+                            );
+                            break 'transmit;
+                        }
                         break;
                     }
                 }
@@ -1013,6 +1110,7 @@ where
 
         *locked_task = Some(AbortOnDropHandle::new(task));
         Ok(SendPunchPacketBothEasySymResponse {
+            interleaved_port,
             is_busy: false,
             base_mapped_addr: Some(cur_mapped_addr),
         })
@@ -1793,6 +1891,7 @@ mod tests {
         let common = Arc::new(UdpHolePunchServerCommon::new(runtime, mock_stun(), sink));
         let server = UdpBothEasySymPunchServer::new(common);
         let request = SendPunchPacketBothEasySym {
+            paired_peer: None,
             udp_socket_count: 1,
             public_ip: Ipv4Addr::new(198, 51, 100, 1),
             transaction_id: 9,

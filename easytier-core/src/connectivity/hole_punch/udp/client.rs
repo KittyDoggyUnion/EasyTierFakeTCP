@@ -1,3 +1,6 @@
+#[cfg(test)] // CDE-LAB
+pub(super) mod paired;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -31,6 +34,13 @@ use super::{
     prediction::{Observation, PortWindow, SAMPLE_BATCHES, predict_windows},
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum PairedResult {
+    Admitted,
+    Retry,
+    Stop,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UdpHolePunchClientError {
     #[error("signaling: {0}")]
@@ -45,9 +55,9 @@ const UDP_ARRAY_SIZE_FOR_HARD_SYM: usize = 84;
 // Bound the extra time before random punching, including all window RPCs.
 const PORT_PREDICTION_TIMEOUT: Duration = Duration::from_secs(5);
 const PORT_WINDOW_PRIMING_GRACE: Duration = Duration::from_secs(1);
-const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
+pub(super) const UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM: usize = 25;
 const DST_PORT_OFFSET: u16 = 20;
-const REMOTE_WAIT_TIME_MS: u64 = 5000;
+pub(super) const REMOTE_WAIT_TIME_MS: u64 = 5000;
 
 pub fn apply_peer_easy_sym_port_offset(base_port: u16, peer_is_incremental: bool) -> u16 {
     if peer_is_incremental {
@@ -809,6 +819,102 @@ where
         }
     }
 
+    pub(super) async fn punch_paired(
+        &self,
+        route: super::paired::Route,
+        sink: &impl super::UdpHolePunchTransportSink,
+    ) -> UdpHolePunchClientResult<PairedResult> {
+        use super::paired;
+        let peer = route.peer;
+        if !route.initiator {
+            return Ok(PairedResult::Stop);
+        }
+        let Some((base, local_port)) = paired::measured_target(
+            &self.runtime,
+            self.stun.as_ref(),
+            route,
+            PORT_PREDICTION_TIMEOUT,
+        )
+        .await?
+        else {
+            tracing::debug!(peer, "paired UDP no stable sequence");
+            return Ok(PairedResult::Stop);
+        };
+        if self.runtime.paired_route(peer).await != Some(route) {
+            return Ok(PairedResult::Stop);
+        }
+        let array = UdpSocketArray::new_with_context(
+            UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM,
+            self.runtime.clone(),
+            self.runtime.socket_context(),
+        );
+        array.start().await?;
+        let tid = rand::random();
+        array.add_interest_tid(tid);
+        defer! { array.remove_interest_tid(tid); }
+        if !self.runtime.paired_allowed(peer) {
+            return Ok(PairedResult::Stop);
+        }
+        tracing::debug!(peer, tid, ?base, local_port, "paired UDP request");
+        let answer = self
+            .signaling
+            .send_punch_packet_both_easy_sym(
+                peer,
+                SendPunchPacketBothEasySym {
+                    paired_peer: Some(peer),
+                    transaction_id: tid,
+                    public_ip: route.local_ip,
+                    dst_port_num: u32::from(local_port),
+                    udp_socket_count: UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM as u32,
+                    wait_time_ms: REMOTE_WAIT_TIME_MS as u32,
+                },
+            )
+            .await?;
+        if answer.is_busy {
+            return Ok(PairedResult::Retry);
+        }
+        let Some(remote) = answer.base_mapped_addr else {
+            return Ok(PairedResult::Stop);
+        };
+        let Some(target) = route.response_target(remote, answer.interleaved_port) else {
+            return Ok(PairedResult::Stop);
+        };
+        if self.runtime.paired_route(peer).await != Some(route) {
+            return Ok(PairedResult::Stop);
+        }
+        tracing::debug!(peer, tid, ?remote, ?target, "paired UDP exchange");
+        let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+        let now = Instant::now();
+        let budget = Duration::from_millis(REMOTE_WAIT_TIME_MS + 1000);
+        let result = timeout(
+            budget,
+            confirm_candidates(
+                &self.runtime,
+                &array,
+                &packet,
+                tid,
+                target,
+                || now.elapsed() < budget && self.runtime.paired_allowed(peer),
+                true,
+                PeerAdmission { peer, sink },
+            ),
+        )
+        .await
+        .unwrap_or(Ok(SymPunchResult::Pending(None)))?;
+        let decision = if matches!(result, SymPunchResult::Admitted) {
+            PairedResult::Admitted
+        } else if matches!(result, SymPunchResult::Pending(None))
+            && array.all_receivers_pending()
+            && self.runtime.paired_allowed(peer)
+        {
+            PairedResult::Retry
+        } else {
+            PairedResult::Stop
+        };
+        tracing::info!(peer, tid, ?decision, "paired UDP finish");
+        Ok(decision)
+    }
+
     #[tracing::instrument(ret, skip(self, sink, round))]
     pub(super) async fn do_hole_punching(
         &self,
@@ -855,6 +961,7 @@ where
             .send_punch_packet_both_easy_sym(
                 dst_peer_id,
                 SendPunchPacketBothEasySym {
+                    paired_peer: None,
                     transaction_id: tid,
                     public_ip: my_public_ip,
                     dst_port_num: easy_sym_target(
@@ -1397,6 +1504,7 @@ mod tests {
                 hard_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_requests: tokio::sync::Mutex::new(Vec::new()),
                 both_response: super::super::SendPunchPacketBothEasySymResponse {
+                    interleaved_port: None,
                     is_busy: false,
                     base_mapped_addr: Some(SocketAddr::from(([127, 0, 0, 1], 40144))),
                 },
@@ -2277,6 +2385,7 @@ mod tests {
         for expired in [false, true] {
             let signaling = Arc::new(RecordingSignaling::new(0).with_both_response(
                 super::super::SendPunchPacketBothEasySymResponse {
+                    interleaved_port: None,
                     is_busy: true,
                     base_mapped_addr: None,
                 },
@@ -2433,6 +2542,7 @@ mod tests {
         let stun = Arc::new(MockStunInfoProvider::default());
         let signaling = Arc::new(RecordingSignaling::new(0).with_both_response(
             super::super::SendPunchPacketBothEasySymResponse {
+                interleaved_port: None,
                 is_busy: true,
                 base_mapped_addr: None,
             },

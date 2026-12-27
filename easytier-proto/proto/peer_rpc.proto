@@ -258,12 +258,16 @@ message SendPunchPacketBothEasySymRequest {
 
   uint32 dst_port_num = 4;
   uint32 wait_time_ms = 5;
+  // Omitted for legacy BothEasySym requests. Bound to the RPC caller.
+  optional uint32 kdu_paired_udp_version = 5001;
 }
 
 message SendPunchPacketBothEasySymResponse {
   // is doing punch with other peer
   bool is_busy = 1;
   common.SocketAddr base_mapped_addr = 2;
+  // One verified interleaved target on the measured IP, never a replacement IP.
+  optional uint32 kdu_interleaved_port = 5001;
 }
 
 service UdpHolePunchRpc {

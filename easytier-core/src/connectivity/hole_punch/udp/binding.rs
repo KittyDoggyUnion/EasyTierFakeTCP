@@ -400,6 +400,38 @@ where
     P: UdpHolePunchPeerSource + 'static,
 {
     type Socket = HostUdpSocket<H>;
+    fn paired_allowed(&self, peer: crate::config::PeerId) -> bool {
+        let flags = self.peer_source.p2p_policy_flags();
+        !flags.disable_p2p
+            && !flags.disable_udp_hole_punching
+            && !flags.disable_sym_hole_punching
+            && self.peer_source.enhanced_udp_punch(peer)
+    }
+    fn paired_connected(&self, peer: crate::config::PeerId) -> bool {
+        self.peer_source.has_protocol(peer, "udp")
+    }
+    async fn paired_route(&self, peer: crate::config::PeerId) -> Option<super::paired::Route> {
+        if !self.paired_allowed(peer) {
+            return None;
+        }
+        let src = self.peer_source.as_ref();
+        let mut candidate = src
+            .candidates()
+            .await
+            .into_iter()
+            .find(|v| v.peer_id == peer)?;
+        candidate.has_direct_connection =
+            src.already_direct(peer, "udp", candidate.has_direct_connection);
+        let local = self.stun.get_stun_info();
+        super::paired::Route::from_candidate(
+            src.local_peer_id(),
+            local.udp_nat_type().into(),
+            super::mapped_ipv4(&local),
+            src.p2p_policy_flags(),
+            &candidate,
+        )
+    }
+
     fn enhanced_punch(&self, target: crate::config::PeerId) -> bool {
         self.peer_source.enhanced_udp_punch(target)
     }

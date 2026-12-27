@@ -370,6 +370,127 @@ where
         Ok(())
     }
 
+    async fn paired_udp(
+        self: Arc<Self>,
+        task: UdpPunchTaskInfo,
+        route: super::paired::Route,
+    ) -> Result<(), Error> {
+        // Two bounded opportunities on the existing symmetric lock. After
+        // exhaustion keep the normal longest backoff, not a five-second
+        // rediscovery loop. No candidate sockets survive a round.
+        let mut wait = BackOff::new(vec![1000, 1000]);
+        for round in 1..=2 {
+            if !self.wait_for_turn(&mut wait, task).await
+                || !self.runtime.paired_allowed(route.peer)
+            {
+                return Ok(());
+            }
+            let outcome = {
+                let _lock = self.sym_punch_lock.lock().await;
+                if self.runtime.paired_route(route.peer).await != Some(route) {
+                    return Ok(());
+                }
+                let attempt = self
+                    .peer_source
+                    .punches()
+                    .attempt(route.peer, "udp", "initiator");
+                tracing::info!(peer=route.peer,round,kind=?route.kind,"paired UDP begin");
+                let ret = self
+                    .both_easy_sym_client
+                    .punch_paired(route, self.transport_sink.as_ref())
+                    .await;
+                (attempt, ret)
+            };
+            let (attempt, result) = outcome;
+            match result {
+                Ok(super::client::PairedResult::Admitted) => {
+                    attempt.finish(Reason::Admitted);
+                    return Ok(());
+                }
+                Ok(super::client::PairedResult::Retry) => {
+                    attempt.finish(Reason::Retry);
+                }
+                Ok(super::client::PairedResult::Stop) => {
+                    attempt.finish(Reason::Failed);
+                    break;
+                }
+                Err(error) => {
+                    // A rejection or transport error is not a port observation.
+                    tracing::debug!(peer = route.peer, ?error, "paired UDP unavailable");
+                    attempt.finish(Reason::Failed);
+                    break;
+                }
+            }
+        }
+        BackOff::new(vec![64_000]).sleep_for_next_backoff().await;
+        Ok(())
+    }
+
+    #[cfg(test)] // CDE-LAB
+    async fn lab_trial(self: Arc<Self>, task: UdpPunchTaskInfo) -> Result<(), Error> {
+        use super::client::{SymPunchResult, paired::Feedback};
+        use super::lab::Trial;
+        let Some(plan) = Trial::active() else {
+            return Ok(());
+        };
+        let peer = task.dst_peer_id;
+        let mut backoff = BackOff::new(vec![1000, 1000]);
+        let mut feedback = Feedback::default();
+        for n in 1..=2 {
+            if !self.wait_for_turn(&mut backoff, task).await {
+                break;
+            }
+            let flags = self.peer_source.p2p_policy_flags();
+            if flags.disable_p2p
+                || flags.disable_sym_hole_punching
+                || !self.peer_source.enhanced_udp_punch(peer)
+                || !plan.initiates(
+                    task.my_nat_type,
+                    task.dst_nat_type,
+                    self.peer_source.local_peer_id(),
+                    peer,
+                )
+            {
+                break;
+            }
+            let attempt = self.peer_source.punches().attempt(peer, "udp", "initiator");
+            tracing::info!(
+                ?plan,
+                ?task,
+                round = n,
+                local_id = self.peer_source.local_peer_id(),
+                "CDE_U begin"
+            );
+            let result = {
+                let _lock = self.sym_punch_lock.lock().await;
+                self.both_easy_sym_client
+                    .paired_trial(plan, task, feedback, self.transport_sink.as_ref())
+                    .await
+            };
+            match result {
+                Ok((SymPunchResult::Admitted, _)) => {
+                    attempt.finish(Reason::Admitted);
+                    return Ok(());
+                }
+                Ok((SymPunchResult::Pending(None), after)) => {
+                    feedback = after;
+                    attempt.finish(Reason::Retry);
+                }
+                other => {
+                    let ret = other.map(|_| None);
+                    let mapped = self.map_client_result(peer, ret);
+                    self.handle_punch_result(attempt, mapped, None, None).await;
+                    break;
+                }
+            }
+        }
+        // Keep the exhausted task registered. A discovery tick must not
+        // create a third round. Hold no socket or lock while waiting for
+        // removal by the task manager, a policy change or guest teardown.
+        tracing::info!(peer, "CDE_U stopped");
+        std::future::pending::<Result<(), Error>>().await
+    }
+
     #[tracing::instrument(skip(self))]
     async fn both_easy_sym(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
@@ -474,7 +595,8 @@ where
 
     async fn collect_peers_need_task(&self) -> Vec<Self::CollectPeerItem> {
         let data = &self.0;
-        let my_nat_type = data.stun.get_stun_info().udp_nat_type;
+        let stun_info = data.stun.get_stun_info();
+        let my_nat_type = stun_info.udp_nat_type;
         let my_nat_type: UdpNatType = NatType::try_from(my_nat_type)
             .unwrap_or(NatType::Unknown)
             .into();
@@ -494,6 +616,12 @@ where
             if policy.disable_udp_hole_punching || !data.peer_source.allow_punch(id, "udp") {
                 return false;
             }
+            if !data.peer_source.enhanced_udp_punch(id)
+                && let Some(flags) = candidate.feature_flag.as_mut()
+            {
+                // Mask only the extension on this local candidate snapshot.
+                flags.kdu_paired_udp_version = None;
+            }
             candidate.has_direct_connection =
                 data.peer_source
                     .already_direct(id, "udp", candidate.has_direct_connection);
@@ -506,6 +634,7 @@ where
             candidates,
             |peer_id| data.blacklist.contains(peer_id),
             book,
+            super::mapped_ipv4(&stun_info),
         );
         for task in &peers_to_connect {
             tracing::info!(
@@ -537,11 +666,20 @@ where
         let before = source.enhanced_udp_punch(id);
         tokio::spawn(async move {
             let work = async move {
+                #[cfg(test)] // CDE-LAB
+                if punch_method == UdpPunchClientMethod::None
+                    && super::lab::Trial::active().is_some()
+                {
+                    return data.lab_trial(item).await;
+                }
                 match punch_method {
                     UdpPunchClientMethod::ConeToCone => data.cone_to_cone(item).await,
                     UdpPunchClientMethod::SymToCone => data.sym_to_cone(item).await,
                     UdpPunchClientMethod::EasySymToEasySym => data.both_easy_sym(item).await,
-                    _ => unreachable!(),
+                    UdpPunchClientMethod::None => match item.paired {
+                        Some(route) => data.paired_udp(item, route).await,
+                        None => Ok(()),
+                    },
                 }
             };
             tokio::pin!(work);
@@ -551,6 +689,7 @@ where
                     event = changed.changed() => {
                         let flags = source.p2p_policy_flags();
                         if event.is_err() || !source.allow_punch(id, "udp") || flags.disable_udp_hole_punching
+                            || (item.paired.is_some() && flags.disable_p2p)
                             || before != source.enhanced_udp_punch(id)
                             || flags.disable_sym_hole_punching != disable_sym_hole_punching {
                             return Ok(());

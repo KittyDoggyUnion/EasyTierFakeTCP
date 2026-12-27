@@ -126,6 +126,7 @@ fn both_easy_symmetric_request_to_rpc(
     request: SendPunchPacketBothEasySym,
 ) -> SendPunchPacketBothEasySymRequest {
     SendPunchPacketBothEasySymRequest {
+        kdu_paired_udp_version: request.paired_peer.map(|_| super::paired::VERSION),
         transaction_id: request.transaction_id,
         public_ip: Some(request.public_ip.into()),
         dst_port_num: request.dst_port_num,
@@ -154,6 +155,7 @@ fn both_easy_symmetric_response_from_rpc(
     response: SendPunchPacketBothEasySymResponse,
 ) -> CoreSendPunchPacketBothEasySymResponse {
     CoreSendPunchPacketBothEasySymResponse {
+        interleaved_port: response.kdu_interleaved_port,
         is_busy: response.is_busy,
         base_mapped_addr: response.base_mapped_addr.map(SocketAddr::from),
     }
@@ -163,6 +165,7 @@ fn both_easy_symmetric_response_to_rpc(
     response: CoreSendPunchPacketBothEasySymResponse,
 ) -> SendPunchPacketBothEasySymResponse {
     SendPunchPacketBothEasySymResponse {
+        kdu_interleaved_port: response.interleaved_port,
         is_busy: response.is_busy,
         base_mapped_addr: response.base_mapped_addr.map(Into::into),
     }
@@ -304,6 +307,11 @@ where
         dst_peer_id: PeerId,
         request: SendPunchPacketBothEasySym,
     ) -> Result<CoreSendPunchPacketBothEasySymResponse, UdpHolePunchSignalError> {
+        if request.paired_peer.is_some_and(|peer| peer != dst_peer_id) {
+            return Err(UdpHolePunchSignalError::RemoteRejected(
+                "paired UDP destination changed".into(),
+            ));
+        }
         let response = self
             .rpc_stub(dst_peer_id)
             .send_punch_packet_both_easy_sym(
@@ -436,11 +444,20 @@ fn easy_symmetric_request_from_rpc(
 
 fn both_easy_symmetric_request_from_rpc(
     input: SendPunchPacketBothEasySymRequest,
+    caller: Option<PeerId>,
 ) -> rpc_types::error::Result<SendPunchPacketBothEasySym> {
     let public_ip = input
         .public_ip
         .ok_or(anyhow::anyhow!("public_ip is required"))?;
+    let paired_peer = match input.kdu_paired_udp_version {
+        None => None,
+        Some(super::paired::VERSION) => {
+            Some(caller.ok_or_else(|| anyhow::anyhow!("paired UDP requires caller identity"))?)
+        }
+        Some(_) => return Err(anyhow::anyhow!("unknown paired UDP request version").into()),
+    };
     Ok(SendPunchPacketBothEasySym {
+        paired_peer,
         transaction_id: input.transaction_id,
         public_ip: public_ip.into(),
         dst_port_num: input.dst_port_num,
@@ -570,9 +587,27 @@ where
         input: SendPunchPacketBothEasySymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketBothEasySymResponse> {
         self.check_caller(&controller)?;
+        #[cfg(test)] // CDE-LAB
+        if super::lab::Trial::active().is_some() {
+            let caller = super::lab::Responder {
+                peer: controller
+                    .source_peer_id()
+                    .ok_or_else(|| anyhow::anyhow!("missing trial caller"))?,
+                policies: self.policies.clone(),
+            };
+            let rpc = UdpHolePunchInbound::send_punch_packet_both_easy_sym(
+                self,
+                both_easy_symmetric_request_from_rpc(input, controller.source_peer_id())?,
+            );
+            let response = super::lab::CALLER
+                .scope(caller, rpc)
+                .await
+                .map_err(signal_error_to_rpc_error)?;
+            return Ok(both_easy_symmetric_response_to_rpc(response));
+        }
         let response = UdpHolePunchInbound::send_punch_packet_both_easy_sym(
             self,
-            both_easy_symmetric_request_from_rpc(input)?,
+            both_easy_symmetric_request_from_rpc(input, controller.source_peer_id())?,
         )
         .await
         .map_err(signal_error_to_rpc_error)?;
@@ -779,6 +814,7 @@ mod tests {
     #[test]
     fn both_easy_symmetric_dto_round_trip_preserves_all_fields() {
         let request = SendPunchPacketBothEasySym {
+            paired_peer: None,
             udp_socket_count: 25,
             public_ip: Ipv4Addr::new(203, 0, 113, 6),
             transaction_id: 16,
@@ -792,7 +828,10 @@ mod tests {
         assert_eq!(rpc.transaction_id, 16);
         assert_eq!(rpc.dst_port_num, 34000);
         assert_eq!(rpc.wait_time_ms, 2500);
-        assert_eq!(both_easy_symmetric_request_from_rpc(rpc).unwrap(), request);
+        assert_eq!(
+            both_easy_symmetric_request_from_rpc(rpc, None).unwrap(),
+            request
+        );
     }
 
     #[test]
@@ -805,6 +844,7 @@ mod tests {
         assert_eq!(hard_symmetric_response_from_rpc(hard_rpc), hard_response);
 
         let both_response = CoreSendPunchPacketBothEasySymResponse {
+            interleaved_port: None,
             is_busy: true,
             base_mapped_addr: Some("198.51.100.8:31008".parse().unwrap()),
         };
@@ -854,9 +894,12 @@ mod tests {
             "Rust error: send_punch_packet_easy_sym request missing listener_addr"
         );
         assert_eq!(
-            both_easy_symmetric_request_from_rpc(SendPunchPacketBothEasySymRequest::default())
-                .unwrap_err()
-                .to_string(),
+            both_easy_symmetric_request_from_rpc(
+                SendPunchPacketBothEasySymRequest::default(),
+                None
+            )
+            .unwrap_err()
+            .to_string(),
             "Rust error: public_ip is required"
         );
     }
@@ -913,6 +956,86 @@ mod tests {
                 panic!("domain error should map to execution error");
             };
             assert_eq!(error.to_string(), expected_message);
+        }
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyBothRequest {
+        #[prost(uint32, tag = "1")]
+        count: u32,
+        #[prost(message, optional, tag = "2")]
+        ip: Option<crate::proto::common::Ipv4Addr>,
+        #[prost(uint32, tag = "3")]
+        tid: u32,
+        #[prost(uint32, tag = "4")]
+        port: u32,
+        #[prost(uint32, tag = "5")]
+        wait: u32,
+    }
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyBothResponse {
+        #[prost(bool, tag = "1")]
+        busy: bool,
+        #[prost(message, optional, tag = "2")]
+        base: Option<crate::proto::common::SocketAddr>,
+    }
+    #[test]
+    fn paired_version_is_separate_from_the_controller_identity_and_legacy_payload() {
+        let input = LegacyBothRequest {
+            count: 25,
+            ip: Some(Ipv4Addr::new(198, 18, 1, 2).into()),
+            tid: 7,
+            port: 40124,
+            wait: 5000,
+        };
+        let bytes = input.encode_to_vec();
+        let mut current = SendPunchPacketBothEasySymRequest::decode(bytes.as_slice()).unwrap();
+        assert_eq!(current.kdu_paired_udp_version, None);
+        let ordinary = both_easy_symmetric_request_from_rpc(current.clone(), Some(23)).unwrap();
+        assert!(ordinary.paired_peer.is_none());
+        assert_eq!(
+            both_easy_symmetric_request_to_rpc(ordinary).encode_to_vec(),
+            bytes
+        );
+        for v in [0, 2, u32::MAX] {
+            current.kdu_paired_udp_version = Some(v);
+            assert!(both_easy_symmetric_request_from_rpc(current.clone(), Some(23)).is_err());
+        }
+        current.kdu_paired_udp_version = Some(1);
+        assert!(both_easy_symmetric_request_from_rpc(current.clone(), None).is_err());
+        let scoped = both_easy_symmetric_request_from_rpc(current.clone(), Some(23)).unwrap();
+        assert_eq!(scoped.paired_peer, Some(23));
+        let new = both_easy_symmetric_request_to_rpc(scoped);
+        assert_eq!(new.encoded_len(), bytes.len() + 4);
+        assert_eq!(
+            LegacyBothRequest::decode(new.encode_to_vec().as_slice()).unwrap(),
+            input
+        );
+    }
+    #[test]
+    fn older_responder_sees_the_measured_endpoint_only() {
+        let base = SocketAddr::from(([198, 18, 2, 2], 31000));
+        let legacy = LegacyBothResponse {
+            busy: false,
+            base: Some(base.into()),
+        };
+        let bytes = legacy.encode_to_vec();
+        let small = SendPunchPacketBothEasySymResponse::decode(bytes.as_slice()).unwrap();
+        let mut response = both_easy_symmetric_response_from_rpc(small);
+        assert!(response.interleaved_port.is_none());
+        assert_eq!(
+            both_easy_symmetric_response_to_rpc(response.clone()).encode_to_vec(),
+            bytes
+        );
+        for (p, cost) in [(1024, 5), (31020, 6), (65535, 6)] {
+            response.interleaved_port = Some(p);
+            let v1 = both_easy_symmetric_response_to_rpc(response.clone());
+            assert_eq!(v1.encoded_len(), bytes.len() + cost);
+            assert_eq!(
+                LegacyBothResponse::decode(v1.encode_to_vec().as_slice()).unwrap(),
+                legacy
+            );
+            assert_eq!(both_easy_symmetric_response_from_rpc(v1), response);
         }
     }
 }

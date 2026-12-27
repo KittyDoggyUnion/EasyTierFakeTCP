@@ -12,6 +12,7 @@ use super::{
 pub struct UdpPunchCandidate {
     pub peer_id: PeerId,
     pub udp_nat_type: NatType,
+    pub paired_ip: Option<std::net::Ipv4Addr>,
     pub feature_flag: Option<PeerFeatureFlag>,
     pub has_direct_connection: bool,
     pub has_recent_traffic: bool,
@@ -22,6 +23,7 @@ pub struct UdpPunchTaskInfo {
     pub dst_peer_id: PeerId,
     pub dst_nat_type: UdpNatType,
     pub my_nat_type: UdpNatType,
+    pub paired: Option<super::paired::Route>,
 }
 
 #[cfg(test)]
@@ -43,6 +45,7 @@ where
         candidates,
         is_blacklisted,
         &Default::default(),
+        None,
     )
 }
 
@@ -55,6 +58,7 @@ pub(super) fn collect_with_observations<I, F>(
     candidates: I,
     is_blacklisted: F,
     book: &PunchBook,
+    local_ip: Option<std::net::Ipv4Addr>,
 ) -> Vec<UdpPunchTaskInfo>
 where
     I: IntoIterator<Item = UdpPunchCandidate>,
@@ -106,12 +110,41 @@ where
             } else {
                 Reason::Ineligible
             };
+            #[cfg(test)] // CDE-LAB
+            let reason = if reason == Reason::Ineligible
+                && !policy.disable_p2p
+                && !policy.disable_sym_hole_punching
+                && !policy.disable_udp_hole_punching
+                && super::lab::Trial::active().is_some_and(|plan| {
+                    plan.initiates(my_nat_type, peer_nat_type, my_peer_id, peer_id)
+                }) {
+                Reason::Scheduled
+            } else {
+                reason
+            };
+            let paired = (reason == Reason::Ineligible)
+                .then(|| {
+                    super::paired::Route::from_candidate(
+                        my_peer_id,
+                        my_nat_type,
+                        local_ip,
+                        policy,
+                        &candidate,
+                    )
+                })
+                .flatten();
+            let reason = match paired {
+                Some(route) if route.initiator => Reason::Scheduled,
+                Some(_) => Reason::Waiting,
+                None => reason,
+            };
             book.decision(peer_id, "udp", reason);
             if reason != Reason::Scheduled {
                 return None;
             }
 
             Some(UdpPunchTaskInfo {
+                paired,
                 dst_peer_id: peer_id,
                 dst_nat_type: peer_nat_type,
                 my_nat_type,
@@ -129,6 +162,7 @@ mod tests {
         UdpPunchCandidate {
             peer_id,
             udp_nat_type,
+            paired_ip: None,
             feature_flag: Some(PeerFeatureFlag::default()),
             has_direct_connection: false,
             has_recent_traffic: false,
@@ -250,5 +284,41 @@ mod tests {
 
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].dst_peer_id, 2);
+    }
+
+    #[test]
+    fn paired_scheduling_preserves_lazy_active_and_legacy_rules() {
+        let mut c = candidate(2, NatType::SymmetricEasyInc);
+        c.paired_ip = Some(std::net::Ipv4Addr::new(198, 18, 2, 2));
+        let local = Some(std::net::Ipv4Addr::new(198, 18, 1, 2));
+        let tasks = |c: UdpPunchCandidate, p: P2pPolicyFlags, blocked: bool| {
+            collect_with_observations(
+                1,
+                NatType::Symmetric.into(),
+                p,
+                [c],
+                |_| blocked,
+                &Default::default(),
+                local,
+            )
+        };
+        let on = P2pPolicyFlags::default();
+        assert!(tasks(c.clone(), on, false).is_empty());
+        c.feature_flag.as_mut().unwrap().kdu_paired_udp_version = Some(1);
+        let lazy = P2pPolicyFlags {
+            lazy_p2p: true,
+            ..on
+        };
+        assert!(tasks(c.clone(), lazy, false).is_empty());
+        assert!(tasks(c.clone(), on, true).is_empty());
+        c.has_recent_traffic = true;
+        assert!(tasks(c.clone(), lazy, false)[0].paired.unwrap().initiator);
+        c.has_direct_connection = true;
+        assert!(tasks(c.clone(), on, false).is_empty());
+        c.has_direct_connection = false;
+        c.paired_ip = None;
+        assert!(tasks(c.clone(), on, false)[0].paired.is_some());
+        c.feature_flag.as_mut().unwrap().kdu_paired_udp_version = None;
+        assert!(tasks(c, on, false).is_empty());
     }
 }

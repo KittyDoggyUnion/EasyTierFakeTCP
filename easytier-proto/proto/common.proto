@@ -312,6 +312,8 @@ message PeerFeatureFlag {
   UUID direct_member = 15;
   bool support_direct_rules = 16;
   bool persistent_direct_identity = 17;
+  // KDU paired UDP. An absent or unknown version never expands eligibility.
+  optional uint32 kdu_paired_udp_version = 5001;
 }
 
 enum SocketType {

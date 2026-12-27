@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use super::super::{HolePunchTunnelSink, port_mapping::UdpPortMappingLease};
 
 use crate::{
-    config::P2pPolicyFlags,
+    config::{P2pPolicyFlags, PeerId},
     connectivity::{
         protocol::ClientProtocolUpgrader,
         transport::{ConnectedTransport, ConnectedUdpSession},
@@ -137,6 +137,8 @@ pub struct SendPunchPacketEasySym {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendPunchPacketBothEasySym {
+    /// The other member. On receive it comes only from the RPC controller.
+    pub paired_peer: Option<PeerId>,
     pub udp_socket_count: u32,
     pub public_ip: Ipv4Addr,
     pub transaction_id: u32,
@@ -146,6 +148,7 @@ pub struct SendPunchPacketBothEasySym {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendPunchPacketBothEasySymResponse {
+    pub interleaved_port: Option<u32>,
     pub is_busy: bool,
     pub base_mapped_addr: Option<SocketAddr>,
 }
@@ -316,6 +319,17 @@ pub trait UdpHolePunchPeerSource: super::super::diagnostics::PunchSource + Send 
 
 #[async_trait]
 pub trait UdpHolePunchRuntime: Send + Sync + 'static {
+    async fn paired_route(&self, _peer: PeerId) -> Option<super::paired::Route> {
+        None
+    }
+    fn paired_allowed(&self, _peer: PeerId) -> bool {
+        false
+    }
+    // A local socket alone does not confirm the intended peer. Hosts without
+    // an admission signal keep the original responder window.
+    fn paired_connected(&self, _peer: PeerId) -> bool {
+        false
+    }
     // Read for each attempt, so a hot patch affects subsequent punches.
     fn enhanced_punch(&self, _target: crate::config::PeerId) -> bool {
         true
