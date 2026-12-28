@@ -58,6 +58,11 @@ impl Default for StunServerConfig {
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
 
+    #[cfg(test)] // CDE-LAB
+    fn tcp_trial_history(&self) -> Option<(i64, [SocketAddr; 3])> {
+        None
+    }
+
     /// Responding UDP STUN destinations, with priority for distinct IPv4 egresses.
     fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
         Vec::new()
@@ -499,6 +504,41 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
+    #[cfg(test)] // CDE-LAB
+    fn tcp_trial_history(&self) -> Option<(i64, [SocketAddr; 3])> {
+        use crate::proto::common::nat_probe::State;
+
+        let guard = self.tcp_nat_test_result.read().unwrap();
+        let when = guard.status.observed_at;
+        if guard.status.state() != State::Success
+            || guard.status.last_success_at != when
+            || !(0..=24).contains(&unix_timestamp().checked_sub(when)?)
+        {
+            return None;
+        }
+        let [a, b, c] = guard.result.as_ref()?.stun_resps.as_slice() else {
+            return None;
+        };
+        let mut servers = BTreeSet::new();
+        for r in [a, b, c] {
+            if r.local_addr != a.local_addr
+                || r.local_addr.port() == 0
+                || r.recv_from_addr != r.stun_server_addr
+                || !servers.insert(r.stun_server_addr.ip())
+            {
+                return None;
+            }
+        }
+        Some((
+            when,
+            [
+                a.mapped_socket_addr?,
+                b.mapped_socket_addr?,
+                c.mapped_socket_addr?,
+            ],
+        ))
+    }
+
     fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
         let guard = self.udp_nat_test_result.read().unwrap();
         let Some(result) = guard.result.as_ref() else {

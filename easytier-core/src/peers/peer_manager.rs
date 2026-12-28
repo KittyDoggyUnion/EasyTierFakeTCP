@@ -2099,6 +2099,14 @@ impl PeerConnectionAdmission {
         let local_identity = self.context.network_identity();
         let is_local_network =
             peer.get_network_identity().network_name == local_identity.network_name;
+        #[cfg(test)] // CDE-LAB
+        if origin == PeerConnectionOrigin::TcpHolePunch
+            && !crate::connectivity::hole_punch::tcp::lab::matches_peer(peer_id, is_local_network)
+        {
+            return Err(Error::SecretKeyError(
+                "TCP trial peer did not match the requested peer".into(),
+            ));
+        }
         if origin == PeerConnectionOrigin::UdpHolePunch
             && peer_id_hint.is_some_and(|id| id != peer_id || !is_local_network)
         {
@@ -2201,6 +2209,14 @@ impl PeerConnectionAdmission {
             ));
         }
         let peer_id = conn.get_peer_id();
+        #[cfg(test)] // CDE-LAB
+        if origin == PeerConnectionOrigin::TcpHolePunch
+            && !crate::connectivity::hole_punch::tcp::lab::matches_peer(peer_id, is_local_network)
+        {
+            return Err(Error::SecretKeyError(
+                "TCP trial peer did not match the requested peer".into(),
+            ));
+        }
         let conn_id = conn.get_conn_id();
         let trusted_foreign_credential =
             matches!(conn.get_peer_identity_type(), PeerIdentityType::Credential)

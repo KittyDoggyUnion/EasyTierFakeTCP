@@ -1,0 +1,539 @@
+//! Decisions for two authorized, isolated TCP peers. Neither peer knows the
+//! other's classification history. Each may disclose only a signed step.
+//! This module receives no gateway settings, ordinal, seed or future mapping.
+use super::trial::{Evidence, Mode, Sample, side};
+use std::{net::SocketAddr, time::Duration};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Steps {
+    local: i16,
+    remote: i16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Prior {
+    pub sample: Sample,
+    pub agreed: Option<Steps>,
+    pub age: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Decision {
+    pub target: SocketAddr,
+    pub reason: Evidence,
+    pub agreed: Option<Steps>,
+}
+
+impl Decision {
+    /// Both peers must be able to project both directions without wrapping.
+    /// The exact address is always the first lane for the two-stride retry.
+    /// Another destination can consume its own mapping. Retain the single
+    /// stride for a gateway which instead preserves a mapping across ports.
+    pub(super) fn alternatives(self, mode: Mode, s: Sample) -> [Option<SocketAddr>; 2] {
+        let none = [None, None];
+        if !mode.combined()
+            || !s.isolated()
+            || self.target != s.remote
+            || self.reason != Evidence::RetryMeasured
+        {
+            return none;
+        }
+        let Some(d) = self.agreed else { return none };
+        let pair = |n: i16| {
+            project(s.local, d.local * n)?;
+            project(s.remote, d.remote * n)
+        };
+        let one = pair(1);
+        if mode == Mode::Literal {
+            return [one, None];
+        }
+        let Some(two) = pair(2) else { return none };
+        [Some(two), if mode == Mode::RaceOnly { None } else { one }]
+    }
+    pub fn reply(self) -> Option<i32> {
+        self.agreed.map(|s| i32::from(s.local))
+    }
+}
+
+fn bounded(d: i32) -> Option<i16> {
+    matches!(d, -8..=-1 | 1..=8).then_some(d as i16)
+}
+
+fn gap(a: SocketAddr, b: SocketAddr) -> i32 {
+    i32::from(b.port()) - i32::from(a.port())
+}
+
+fn project(addr: SocketAddr, d: i16) -> Option<SocketAddr> {
+    let p = addr.port().checked_add_signed(d).filter(|&p| p >= 1024)?;
+    Some(SocketAddr::new(addr.ip(), p))
+}
+
+/// Classifier records are sampled before the first anchor, not inferred
+/// from the distance between the two anchors after the dial.
+#[allow(dead_code)]
+pub(super) fn offer(
+    history: Option<[SocketAddr; 3]>,
+    old: Option<Prior>,
+    bound: u16,
+    local: SocketAddr,
+) -> Option<i32> {
+    offer_for(Mode::Auto, history, old, bound, local)
+}
+
+fn fresh(mode: Mode, age: Duration) -> bool {
+    let earliest = if mode.combined() { 3 } else { 10 };
+    (Duration::from_secs(earliest)..=Duration::from_secs(24)).contains(&age)
+}
+
+pub(super) fn offer_for(
+    mode: Mode,
+    history: Option<[SocketAddr; 3]>,
+    old: Option<Prior>,
+    bound: u16,
+    local: SocketAddr,
+) -> Option<i32> {
+    side(local)?;
+    if bound == 0 {
+        return None;
+    }
+    let [a, b, c] = history?;
+    let first = old.map_or(local, |v| v.sample.local);
+    if [a, b, c, first]
+        .iter()
+        .any(|&v| side(v).is_none() || v.ip() != local.ip())
+    {
+        return None;
+    }
+    let d = gap(a, b);
+    let step = bounded(d)?;
+    if gap(b, c) != d || gap(c, first) != d || project(first, step).is_none() {
+        return None;
+    }
+    if let Some(prev) = old {
+        if !prev.sample.isolated()
+            || prev.sample.bound == bound
+            || !fresh(mode, prev.age)
+            || prev.agreed?.local != step
+            || movement(first, local, step).is_none()
+        {
+            return None;
+        }
+    }
+    Some(d)
+}
+
+fn movement(first: SocketAddr, now: SocketAddr, step: i16) -> Option<u8> {
+    if first.ip() != now.ip() {
+        return None;
+    }
+    let diff = gap(first, now);
+    (1..=2).find(|&n| diff == i32::from(n) * i32::from(step))
+}
+
+/// The offer and response describe *actual* local classifier steps. The
+/// original address fields always hold the current, real STUN responses.
+/// An absent offer forces a measured target for both peers. Bad wire
+/// values cannot select another address or cause a new attempt.
+pub(super) fn select(
+    mode: Mode,
+    prior: Option<Prior>,
+    sample: Sample,
+    offered: Option<i32>,
+    received: Option<i32>,
+) -> Option<Decision> {
+    use Evidence::*;
+    if !mode.uses_steps() || !sample.isolated() {
+        return None;
+    }
+    if let Some(prev) = prior {
+        if !prev.sample.isolated()
+            || prev.sample.bound == sample.bound
+            || prev.sample.local.ip() != sample.local.ip()
+            || prev.sample.remote.ip() != sample.remote.ip()
+            || !fresh(mode, prev.age)
+        {
+            return None;
+        }
+    }
+    for value in [offered, received].into_iter().flatten() {
+        bounded(value)?;
+    }
+    let measured = Decision {
+        target: sample.remote,
+        reason: NoAgreement,
+        agreed: None,
+    };
+    let (Some(local), Some(remote)) = (offered, received) else {
+        return Some(measured);
+    };
+    let steps = Steps {
+        local: bounded(local)?,
+        remote: bounded(remote)?,
+    };
+    let (advance, reason) = if let Some(prev) = prior {
+        if prev.agreed != Some(steps) {
+            return None;
+        }
+        let here = movement(prev.sample.local, sample.local, steps.local)?;
+        let there = movement(prev.sample.remote, sample.remote, steps.remote)?;
+        match (here, there) {
+            (1, 1) => (false, BothMeasured),
+            (1, 2) => (true, RemoteAdvanced),
+            (2, 1) => (false, RemoteMeasured),
+            // Both gateways consumed two strides and the double advance
+            // already failed without contact. Try the measured binding.
+            // This diversifies a silent retry, it does NOT detect the future.
+            (2, 2) if mode == Mode::Auto || mode.combined() => (false, RetryMeasured),
+            (2, 2) => (true, RetryAdvance),
+            _ => return None,
+        }
+    } else if mode.combined() {
+        // A binding that is reusable only on the first dial cannot be recovered later.
+        (false, MeasuredFirst)
+    } else {
+        project(sample.local, steps.local)?;
+        (true, BothAdvance)
+    };
+    // A failed checked addition is terminal on *both* sides, including
+    // the side which will itself target an unchanged binding.
+    if matches!(reason, RemoteMeasured | RetryAdvance) {
+        project(sample.local, steps.local)?;
+    }
+    let target = if advance {
+        project(sample.remote, steps.remote)?
+    } else {
+        sample.remote
+    };
+    Some(Decision {
+        target,
+        reason,
+        agreed: Some(steps),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ep(id: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([198, 18, id, 2], port))
+    }
+    fn mk(local: u16, remote: u16, bound: u16) -> Sample {
+        Sample {
+            local: ep(1, local),
+            remote: ep(2, remote),
+            bound,
+        }
+    }
+    fn flip(s: Sample) -> Sample {
+        Sample {
+            local: s.remote,
+            remote: s.local,
+            bound: s.bound + 2,
+        }
+    }
+    fn past(addr: SocketAddr, d: i16) -> [SocketAddr; 3] {
+        [3, 2, 1].map(|n| project(addr, -d * n).unwrap())
+    }
+    fn shifted(a: Sample, d: i16, e: i16, x: i16, y: i16) -> Sample {
+        Sample {
+            local: project(a.local, d * x).unwrap(),
+            remote: project(a.remote, e * y).unwrap(),
+            bound: a.bound + 1,
+        }
+    }
+    fn initial(s: Sample, d: i16, e: i16) -> Prior {
+        let lhs = offer(Some(past(s.local, d)), None, s.bound, s.local);
+        let rhs = offer(Some(past(s.remote, e)), None, s.bound + 2, s.remote);
+        let result = select(Mode::Auto, None, s, lhs, rhs).unwrap();
+        assert_eq!(result.target, project(s.remote, e).unwrap());
+        assert_eq!(result.reply(), lhs);
+        Prior {
+            sample: s,
+            agreed: result.agreed,
+            age: Duration::from_secs(14),
+        }
+    }
+    fn again(a: Prior, s: Sample, mode: Mode) -> Decision {
+        let hit = a.agreed.unwrap();
+        let lhs = offer(
+            Some(past(a.sample.local, hit.local)),
+            Some(a),
+            s.bound,
+            s.local,
+        );
+        assert_eq!(lhs, Some(hit.local.into()));
+        select(mode, Some(a), s, lhs, Some(hit.remote.into())).unwrap()
+    }
+    #[test]
+    fn recorded_seventh_and_mixed_failures() {
+        let prior = initial(mk(35084, 36858, 46311), 4, -2);
+        let second = mk(35092, 36854, 46749);
+        let d = again(prior, second, Mode::Auto);
+        assert_eq!(
+            (d.target.port(), d.reason),
+            (36854, Evidence::RetryMeasured)
+        );
+        assert_eq!(again(prior, second, Mode::Forward).target.port(), 36852);
+        let prior = initial(mk(31500, 34500, 52000), 3, 2);
+        let d = again(prior, mk(31503, 34504, 52001), Mode::Auto);
+        assert_eq!(
+            (d.target.port(), d.reason),
+            (34506, Evidence::RemoteAdvanced)
+        );
+    }
+    #[test]
+    fn all_signed_steps_each_side_only_sees_its_own_history() {
+        let start = mk(31521, 34507, 52000);
+        for d in (-8..=8).filter(|n| *n != 0) {
+            for e in (-8..=8).filter(|n| *n != 0) {
+                let a = initial(start, d, e);
+                let b = initial(flip(start), e, d);
+                for x in 1..=2 {
+                    for y in 1..=2 {
+                        let s = shifted(start, d, e, x, y);
+                        let left = again(a, s, Mode::Auto);
+                        let right = again(b, flip(s), Mode::Auto);
+                        let hit = |addr, h, t, step| {
+                            if h == 2 && t == 1 {
+                                project(addr, step).unwrap()
+                            } else {
+                                addr
+                            }
+                        };
+                        assert_eq!(left.target, hit(s.remote, y, x, e));
+                        assert_eq!(right.target, hit(s.local, x, y, d));
+                        assert_eq!(left.reply(), Some(i32::from(d)));
+                        assert_eq!(right.reply(), Some(i32::from(e)));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn absent_and_malformed_do_not_extrapolate() {
+        let s = mk(38000, 41000, 50432);
+        for (left, right) in [(None, None), (Some(-1), None), (None, Some(3))] {
+            let d = select(Mode::Auto, None, s, left, right).unwrap();
+            assert_eq!(
+                (d.target, d.reply(), d.reason),
+                (s.remote, None, Evidence::NoAgreement)
+            );
+        }
+        for bad in [i32::MIN, -9, 0, 9, i32::MAX] {
+            assert!(select(Mode::Auto, None, s, Some(1), Some(bad)).is_none());
+            assert!(select(Mode::Auto, None, s, Some(bad), None).is_none());
+        }
+        let old = initial(s, 1, 2);
+        let second = shifted(s, 1, 2, 2, 2);
+        assert!(select(Mode::Auto, Some(old), second, Some(1), Some(4)).is_none());
+        let silent = Prior {
+            agreed: None,
+            ..old
+        };
+        assert_eq!(
+            offer(
+                Some(past(s.local, 1)),
+                Some(silent),
+                second.bound,
+                second.local
+            ),
+            None
+        );
+        assert_eq!(
+            select(Mode::Auto, Some(silent), second, None, None)
+                .unwrap()
+                .target,
+            second.remote
+        );
+    }
+    #[test]
+    fn refuse_to_train_on_noise_and_stale_or_reused_local_socket() {
+        let s = mk(41000, 35000, 40561);
+        let mut hist = past(s.local, -3);
+        for d in [-9, 9, 0] {
+            assert_eq!(offer(Some(past(s.local, d)), None, s.bound, s.local), None);
+        }
+        assert_eq!(offer(None, None, s.bound, s.local), None);
+        assert_eq!(offer(Some(hist), None, 0, s.local), None);
+        hist[1] = ep(2, 41006);
+        assert_eq!(offer(Some(hist), None, s.bound, s.local), None);
+        hist[1] = ep(1, 41007);
+        assert_eq!(offer(Some(hist), None, s.bound, s.local), None);
+        let prev = initial(s, -3, 4);
+        let b = shifted(s, -3, 4, 2, 1);
+        for millis in [0, 9999, 24001, u64::MAX] {
+            let stale = Prior {
+                age: Duration::from_millis(millis),
+                ..prev
+            };
+            assert_eq!(
+                offer(Some(past(s.local, -3)), Some(stale), b.bound, b.local),
+                None
+            );
+            assert!(select(Mode::Auto, Some(stale), b, None, None).is_none());
+        }
+        for secs in [10, 24] {
+            assert!(
+                select(
+                    Mode::Auto,
+                    Some(Prior {
+                        age: Duration::from_secs(secs),
+                        ..prev
+                    }),
+                    b,
+                    Some(-3),
+                    Some(4)
+                )
+                .is_some()
+            );
+        }
+        for now in [
+            Sample {
+                bound: s.bound,
+                ..b
+            },
+            Sample {
+                remote: ep(1, 42000),
+                ..b
+            },
+            Sample {
+                remote: ep(2, 35012),
+                ..b
+            },
+            Sample {
+                local: ep(1, 41000),
+                ..b
+            },
+            Sample {
+                remote: "[::1]:2300".parse().unwrap(),
+                ..b
+            },
+        ] {
+            assert!(select(Mode::Auto, Some(prev), now, Some(-3), Some(4)).is_none());
+        }
+        assert!(select(Mode::Calibrated, None, s, Some(-3), Some(4)).is_none());
+    }
+    #[test]
+    fn combined_preserves_first_only_and_compensates_for_a_second_flow() {
+        let s = mk(37260, 35450, 45501);
+        let opening = select(Mode::Hybrid, None, s, Some(4), Some(-2)).unwrap();
+        assert_eq!(opening.target, s.remote);
+        assert_eq!(opening.reason, Evidence::MeasuredFirst);
+        assert_eq!(opening.alternatives(Mode::Hybrid, s), [None, None]);
+        let prior = Prior {
+            sample: s,
+            agreed: opening.agreed,
+            age: Duration::from_secs(4),
+        };
+        let v = mk(37268, 35446, 45502);
+        for mode in [Mode::Hybrid, Mode::Serial, Mode::Literal, Mode::RaceOnly] {
+            let choice = select(mode, Some(prior), v, Some(4), Some(-2)).unwrap();
+            assert_eq!(choice.target, v.remote);
+            let next = choice.alternatives(mode, v);
+            let one = Some(ep(2, 35444));
+            let two = Some(ep(2, 35442));
+            match mode {
+                Mode::Hybrid | Mode::Serial => assert_eq!(next, [two, one]),
+                Mode::Literal => assert_eq!(next, [one, None]),
+                Mode::RaceOnly => assert_eq!(next, [two, None]),
+                _ => unreachable!(),
+            }
+        }
+        assert!(select(Mode::Auto, Some(prior), v, Some(4), Some(-2)).is_none());
+    }
+
+    #[test]
+    fn combined_only_branches_after_verified_two_stride_movement_on_both_sides() {
+        let a = mk(32123, 44117, 50123);
+        for d in (-8..=8).filter(|k| *k != 0) {
+            for e in (-8..=8).filter(|k| *k != 0) {
+                let prior = initial(a, d, e);
+                for left in 1..=2 {
+                    for right in 1..=2 {
+                        let b = shifted(a, d, e, left, right);
+                        let here = again(prior, b, Mode::Hybrid);
+                        let rev = again(initial(flip(a), e, d), flip(b), Mode::Hybrid);
+                        assert_eq!(here.target, again(prior, b, Mode::Auto).target);
+                        assert_eq!(
+                            here.alternatives(Mode::Hybrid, b),
+                            if left == 2 && right == 2 {
+                                [project(b.remote, 2 * e), project(b.remote, e)]
+                            } else {
+                                [None, None]
+                            }
+                        );
+                        assert_eq!(
+                            rev.alternatives(Mode::Hybrid, flip(b)),
+                            if left == 2 && right == 2 {
+                                [project(b.local, 2 * d), project(b.local, d)]
+                            } else {
+                                [None, None]
+                            }
+                        );
+                        let missing =
+                            select(Mode::Hybrid, Some(prior), b, None, Some(i32::from(e))).unwrap();
+                        assert_eq!(missing.alternatives(Mode::Hybrid, b), [None, None]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combined_rejects_premature_delayed_and_wrapped_projections() {
+        let s = mk(65532, 1027, 49999);
+        let b = mk(65534, 1025, 50000);
+        let a = initial(s, 1, -1);
+        for ms in [2999, 3000, 24000, 24001] {
+            let old = Prior {
+                age: Duration::from_millis(ms),
+                ..a
+            };
+            let accept = (3000..=24000).contains(&ms);
+            assert_eq!(
+                offer_for(
+                    Mode::Hybrid,
+                    Some(past(s.local, 1)),
+                    Some(old),
+                    b.bound,
+                    b.local
+                )
+                .is_some(),
+                accept
+            );
+            let v = select(Mode::Hybrid, Some(old), b, Some(1), Some(-1));
+            assert_eq!(v.is_some(), accept);
+            if let Some(q) = v {
+                assert_eq!(q.alternatives(Mode::Hybrid, b), [None, None]);
+            }
+        }
+        assert!(select(Mode::Hybrid, Some(a), b, Some(1), Some(-2)).is_none());
+        assert!(select(Mode::Hybrid, Some(a), b, Some(1), Some(0)).is_none());
+    }
+
+    #[test]
+    fn neither_side_uses_a_wrapped_target() {
+        for (port, d) in [(65535, 1), (65532, 6), (1024, -1), (1026, -3)] {
+            let s = mk(34454, port, 52000);
+            assert_eq!(
+                offer(Some(past(s.remote, d)), None, s.bound, s.remote),
+                None
+            );
+            assert!(select(Mode::Auto, None, s, Some(2), Some(i32::from(d))).is_none());
+        }
+        let a = mk(34454, 65533, 52000);
+        let b = mk(34455, 65535, 52001);
+        assert!(select(Mode::Auto, Some(initial(a, 1, 1)), b, Some(1), Some(1)).is_none());
+        assert!(
+            select(
+                Mode::Auto,
+                Some(initial(flip(a), 1, 1)),
+                flip(b),
+                Some(1),
+                Some(1)
+            )
+            .is_none()
+        );
+    }
+}

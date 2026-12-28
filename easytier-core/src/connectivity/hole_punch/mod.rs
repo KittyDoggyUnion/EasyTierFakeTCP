@@ -9,6 +9,8 @@ mod peer_adapters;
 pub(crate) mod policy;
 pub mod port_mapping;
 pub(crate) mod tcp;
+#[cfg(test)] // CDE-LAB
+pub use tcp::lab::record_driver_progress;
 pub(crate) mod udp;
 
 /// Registration seam for hole-punch RPC services.

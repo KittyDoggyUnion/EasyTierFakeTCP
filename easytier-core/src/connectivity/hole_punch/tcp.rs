@@ -1,5 +1,8 @@
 #![cfg_attr(not(feature = "tcp-hole-punch"), allow(dead_code))]
 
+#[cfg(test)] // CDE-LAB
+pub(crate) mod lab;
+
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
@@ -205,6 +208,8 @@ where
             .upgrade_client(ConnectedTransport::Tcp(socket), requested_url)
             .await
             .map_err(TcpHolePunchTransportError::Upgrade)?;
+        #[cfg(test)] // CDE-LAB
+        let tunnel = lab::initial_frame::protect(tunnel, admission);
         match admission {
             TcpHolePunchAdmission::Client => {
                 self.tunnel_sink
@@ -235,6 +240,8 @@ where
                 "TCP hole-punch protocol returned a tunnel acceptor"
             )));
         };
+        #[cfg(test)] // CDE-LAB
+        let tunnel = lab::initial_frame::protect(tunnel, TcpHolePunchAdmission::Server);
         self.tunnel_sink
             .add_server_tunnel(tunnel, PeerConnectionOrigin::TcpHolePunch)
             .await
@@ -300,6 +307,8 @@ pub async fn try_connect_to_remote<H, AcceptedSocket>(
     transport: TcpPunchTransport,
     admission: TcpHolePunchAdmission,
     max_attempts: u32,
+    #[cfg(test)] // CDE-LAB
+    observation: Option<&lab::Round>,
 ) -> anyhow::Result<()>
 where
     H: VirtualTcpSocketFactory,
@@ -331,10 +340,14 @@ where
         let options = TcpConnectOptions::hole_punch(remote_mapped_addr, Some(bind_addr))
             .with_purpose(transport.connect_purpose())
             .with_bind(bind);
-        if let Ok(Ok(socket)) =
+        let connection =
             crate::foundation::time::timeout(Duration::from_secs(3), host.connect_tcp(options))
-                .await
-        {
+                .await;
+        #[cfg(test)] // CDE-LAB
+        if let Some(observer) = observation {
+            observer.dial(attempts, &connection)?;
+        }
+        if let Ok(Ok(socket)) = connection {
             let admission_result = transport_sink
                 .add_connected_transport(socket, requested_url.clone(), admission)
                 .await;
@@ -349,6 +362,10 @@ where
                         ?error,
                         "tcp hole punch server connected and added client tunnel failed"
                     );
+                    #[cfg(test)] // CDE-LAB
+                    if observation.is_some() {
+                        return Err(error);
+                    }
                     continue;
                 }
             }
@@ -391,6 +408,8 @@ pub async fn accept_connections<L, ConnectedSocket>(
     >,
     transport: TcpPunchTransport,
     dst_peer_id: PeerId,
+    #[cfg(test)] // CDE-LAB
+    observation: Option<&lab::Round>,
 ) -> anyhow::Result<()>
 where
     L: VirtualTcpListener,
@@ -399,6 +418,10 @@ where
     loop {
         match listener.accept().await {
             Ok((socket, _)) => {
+                #[cfg(test)] // CDE-LAB
+                if let Some(observer) = observation {
+                    observer.connected(&socket, "accept")?;
+                }
                 let local_url =
                     transport.url(bind_addr_for_port(listener.local_addr()?.port(), false));
                 if let Err(error) = transport_sink
@@ -406,6 +429,10 @@ where
                     .await
                 {
                     tracing::error!(?error, "tcp hole punch transport admission error");
+                    #[cfg(test)] // CDE-LAB
+                    if observation.is_some() {
+                        return Err(error.into());
+                    }
                     continue;
                 }
 
@@ -417,6 +444,10 @@ where
             }
             Err(error) => {
                 tracing::error!(?error, "tcp hole punch accept error");
+                #[cfg(test)] // CDE-LAB
+                if observation.is_some() {
+                    return Err(error.into());
+                }
             }
         }
     }
@@ -505,6 +536,8 @@ where
     tasks: Arc<Mutex<JoinSet<()>>>,
     reaper: Mutex<Option<AbortOnDropHandle<()>>>,
     stopping: AtomicBool,
+    #[cfg(test)] // CDE-LAB
+    lab: Arc<lab::Session>,
 }
 
 impl<H> TcpHolePunchServer<H>
@@ -519,6 +552,8 @@ where
         transport: TcpPunchTransport,
         punches: super::diagnostics::PunchBook,
         policies: Arc<dyn super::diagnostics::PunchPolicy>,
+        #[cfg(test)] // CDE-LAB
+        lab: Arc<lab::Session>,
     ) -> Arc<Self> {
         Arc::new(Self {
             punches,
@@ -531,6 +566,8 @@ where
             tasks: Arc::new(Mutex::new(JoinSet::new())),
             reaper: Mutex::new(None),
             stopping: AtomicBool::new(true),
+            #[cfg(test)] // CDE-LAB
+            lab,
         })
     }
 
@@ -603,6 +640,16 @@ where
             return Err(anyhow::anyhow!("connector_mapped_addr is malformed").into());
         }
 
+        #[cfg(test)] // CDE-LAB
+        let mut round = self
+            .lab
+            .reserve(
+                caller,
+                local_nat_type,
+                lab::Role::Responder,
+                self.stun.as_ref(),
+            )
+            .await?;
         let local_port = select_local_port(
             self.host.as_ref(),
             self.socket_context.clone(),
@@ -623,6 +670,49 @@ where
             "tcp hole punch rpc responding with listener mapped addr and start connecting"
         );
 
+        #[cfg(test)] // CDE-LAB
+        if let Some(r) = round.take_if(lab::paired::front_loaded) {
+            let pair = lab::paired::measure(r, local_port, local_mapped_addr, remote_mapped_addr)?;
+            let mut tasks = self.tasks.lock().unwrap();
+            if self.stopping.load(Ordering::Acquire) {
+                return Err(rpc_types::error::Error::Shutdown);
+            }
+            if let Some(pair) = pair {
+                let host = self.host.clone();
+                let sink = self.transport_sink.clone();
+                let context = self.socket_context.clone();
+                let policies = self.policies.clone();
+                let stun = self.stun.clone();
+                let attempt =
+                    caller.map(|id| self.punches.attempt(id, transport.name(), "responder"));
+                tasks.spawn(async move {
+                    let outcome = pair
+                        .run(host, sink, context, policies.as_ref(), stun.as_ref())
+                        .await;
+                    if let Some(attempt) = attempt {
+                        attempt.finish(if outcome.is_ok() {
+                            Reason::Admitted
+                        } else {
+                            Reason::Failed
+                        });
+                    }
+                });
+            }
+            return Ok(TcpHolePunchResponse {
+                listener_mapped_addr: Some(local_mapped_addr.into()),
+            });
+        }
+        #[cfg(test)] // CDE-LAB
+        let remote_mapped_addr = lab::choose(
+            &mut round,
+            local_port,
+            local_mapped_addr,
+            remote_mapped_addr,
+        )?;
+        #[cfg(test)] // CDE-LAB
+        let policies = self.policies.clone();
+        #[cfg(test)] // CDE-LAB
+        let stun = self.stun.clone();
         let host = self.host.clone();
         let socket_context = self.socket_context.clone();
         let transport_sink = self.transport_sink.clone();
@@ -632,7 +722,24 @@ where
         }
         let attempt = caller.map(|id| self.punches.attempt(id, transport.name(), "responder"));
         tasks.spawn(async move {
-            let result = try_connect_to_remote(
+            #[cfg(test)] // CDE-LAB
+            if let Some(r) = round.take_if(lab::hybrid::enabled) {
+                let ok = lab::hybrid::run(
+                    r,
+                    host,
+                    transport_sink,
+                    socket_context,
+                    policies.as_ref(),
+                    stun.as_ref(),
+                )
+                .await
+                    == Reason::Admitted;
+                if let Some(attempt) = attempt {
+                    attempt.finish(if ok { Reason::Admitted } else { Reason::Failed });
+                }
+                return;
+            }
+            let connect = try_connect_to_remote(
                 host,
                 transport_sink,
                 remote_mapped_addr,
@@ -641,8 +748,20 @@ where
                 transport,
                 TcpHolePunchAdmission::Client,
                 5,
-            )
-            .await;
+                #[cfg(test)] // CDE-LAB
+                round.as_ref(),
+            );
+            #[cfg(test)] // CDE-LAB
+            let connect = lab::guarded(
+                &round,
+                policies.as_ref(),
+                lab::scoped(round.as_ref(), connect),
+            );
+            let result = connect.await;
+            #[cfg(test)] // CDE-LAB
+            if let Some(round) = round {
+                round.complete(result.is_ok());
+            }
             if let Some(attempt) = attempt {
                 attempt.finish(if result.is_ok() {
                     Reason::Admitted
@@ -704,6 +823,8 @@ where
     transport_sink: Arc<TcpHolePunchTransportSinkFor<H>>,
     transport: TcpPunchTransport,
     blacklist: TcpHolePunchBlacklist,
+    #[cfg(test)] // CDE-LAB
+    lab: Arc<lab::Session>,
 }
 
 impl<H, P> TcpHolePunchConnectorData<H, P>
@@ -753,6 +874,10 @@ where
             match outcome {
                 Ok(reason) => {
                     attempt.finish(reason);
+                    #[cfg(test)] // CDE-LAB
+                    if reason == Reason::Retry {
+                        continue;
+                    }
                     break;
                 }
                 Err(error) => match error.downcast_ref::<rpc_types::error::Error>() {
@@ -782,7 +907,20 @@ where
         let local_nat_type =
             NatType::try_from(self.stun.get_stun_info().tcp_nat_type).unwrap_or(NatType::Unknown);
         tracing::debug!(?local_nat_type, "tcp hole punch initiator start");
-        if is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown {
+        let skip = is_symmetric_tcp_nat(local_nat_type) || local_nat_type == NatType::Unknown;
+        #[cfg(test)] // CDE-LAB
+        let mut round = self
+            .lab
+            .reserve(
+                Some(dst_peer_id),
+                local_nat_type,
+                lab::Role::Initiator,
+                self.stun.as_ref(),
+            )
+            .await?;
+        #[cfg(test)] // CDE-LAB
+        let skip = skip && round.is_none();
+        if skip {
             return Ok(if local_nat_type == NatType::Unknown {
                 Reason::LocalUnknown
             } else {
@@ -839,7 +977,43 @@ where
             "tcp hole punch initiator rpc returned"
         );
 
-        if try_connect_to_remote(
+        #[cfg(test)] // CDE-LAB
+        if let Some(r) = round.take_if(lab::paired::front_loaded) {
+            let Some(pair) =
+                lab::paired::measure(r, local_port, local_mapped_addr, remote_mapped_addr)?
+            else {
+                return Ok(Reason::Retry);
+            };
+            pair.run(
+                self.host.clone(),
+                self.transport_sink.clone(),
+                self.socket_context.clone(),
+                self.peer_source.policies(),
+                self.stun.as_ref(),
+            )
+            .await?;
+            return Ok(Reason::Admitted);
+        }
+        #[cfg(test)] // CDE-LAB
+        let remote_mapped_addr = lab::choose(
+            &mut round,
+            local_port,
+            local_mapped_addr,
+            remote_mapped_addr,
+        )?;
+        #[cfg(test)] // CDE-LAB
+        if let Some(r) = round.take_if(lab::hybrid::enabled) {
+            return Ok(lab::hybrid::run(
+                r,
+                self.host.clone(),
+                self.transport_sink.clone(),
+                self.socket_context.clone(),
+                self.peer_source.policies(),
+                self.stun.as_ref(),
+            )
+            .await);
+        }
+        let connect = try_connect_to_remote(
             self.host.clone(),
             self.transport_sink.clone(),
             remote_mapped_addr,
@@ -848,10 +1022,16 @@ where
             transport,
             TcpHolePunchAdmission::Server,
             1,
-        )
-        .await
-        .is_ok()
-        {
+            #[cfg(test)] // CDE-LAB
+            round.as_ref(),
+        );
+        #[cfg(test)] // CDE-LAB
+        let connect = lab::scoped(round.as_ref(), connect);
+        if connect.await.is_ok() {
+            #[cfg(test)] // CDE-LAB
+            if let Some(round) = round {
+                round.complete(true);
+            }
             tracing::info!(
                 dst_peer_id,
                 local_port,
@@ -862,6 +1042,11 @@ where
             return Ok(Reason::Admitted);
         }
 
+        #[cfg(test)] // CDE-LAB
+        if let Some(terminal) = round.take_if(|r| !r.empty_timeout()) {
+            terminal.complete(false);
+            return Ok(Reason::Failed);
+        }
         tracing::debug!(
             dst_peer_id,
             local_port,
@@ -886,16 +1071,29 @@ where
             "tcp hole punch initiator listening"
         );
 
-        crate::foundation::time::timeout(
+        let accepted = crate::foundation::time::timeout(
             Duration::from_secs(10),
             accept_connections(
                 listener,
                 self.transport_sink.clone(),
                 transport,
                 dst_peer_id,
+                #[cfg(test)] // CDE-LAB
+                round.as_ref(),
             ),
-        )
-        .await??;
+        );
+        #[cfg(test)] // CDE-LAB
+        let accepted = lab::scoped(round.as_ref(), accepted);
+        let accepted = accepted.await;
+        #[cfg(test)] // CDE-LAB
+        if let Some(round) = round {
+            if accepted.is_err() {
+                round.complete(false);
+            } else if matches!(&accepted, Ok(Ok(()))) {
+                round.complete(true);
+            }
+        }
+        accepted??;
 
         tracing::info!(
             dst_peer_id,
@@ -958,6 +1156,16 @@ where
                 }
             } else {
                 Reason::Scheduled
+            };
+            #[cfg(test)] // CDE-LAB
+            let reason = if reason == Reason::Symmetric
+                && self
+                    .lab
+                    .schedule(local_peer_id, &candidate, policy, self.stun.as_ref())
+            {
+                Reason::Scheduled
+            } else {
+                reason
             };
             book.decision(peer_id, self.transport.name(), reason);
             if reason != Reason::Scheduled {
@@ -1083,6 +1291,8 @@ where
         let entries = enabled
             .into_iter()
             .map(|transport| {
+                #[cfg(test)] // CDE-LAB
+                let lab = lab::Session::new(&peer_source, transport);
                 let server = TcpHolePunchServer::new(
                     host.clone(),
                     stun.clone(),
@@ -1091,6 +1301,8 @@ where
                     transport,
                     peer_source.punches().clone(),
                     Arc::new(peer_source.policies().clone()),
+                    #[cfg(test)] // CDE-LAB
+                    lab.clone(),
                 );
                 let data = Arc::new(TcpHolePunchConnectorData {
                     host: host.clone(),
@@ -1100,6 +1312,8 @@ where
                     transport_sink: transport_sink.clone(),
                     transport,
                     blacklist: TcpHolePunchBlacklist::new(),
+                    #[cfg(test)] // CDE-LAB
+                    lab,
                 });
                 let client = PeerTaskManager::new_with_external_signal(
                     TcpHolePunchPeerTaskLauncher(data),
@@ -1387,6 +1601,8 @@ mod tests {
                 transport,
                 TcpHolePunchAdmission::Client,
                 1,
+                #[cfg(test)] // CDE-LAB
+                None,
             )
             .await
             .unwrap();
