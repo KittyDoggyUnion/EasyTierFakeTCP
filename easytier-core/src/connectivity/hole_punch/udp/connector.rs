@@ -318,7 +318,20 @@ where
         let mut port_idx = rand::random();
 
         loop {
-            if !self.wait_for_turn(&mut backoff, task_info).await {
+            let may_warm = round > 0
+                && task_info.my_nat_type.is_hard_sym()
+                && backoff.next_delay_ms() >= 2000
+                && !self.should_skip_blacklisted(task_info.dst_peer_id);
+            let proceed = {
+                let turn = self.wait_for_turn(&mut backoff, task_info);
+                tokio::pin!(turn);
+                tokio::select! {
+                    biased;
+                    ready = &mut turn => ready,
+                    _ = self.sym_to_cone_client.supplement(task_info.dst_peer_id), if may_warm => turn.await,
+                }
+            };
+            if !proceed {
                 break;
             }
 
@@ -643,6 +656,13 @@ where
 
         let my_peer_id = data.peer_source.local_peer_id();
         let policy = data.peer_source.p2p_policy_flags();
+        if !my_nat_type.is_hard_sym()
+            || policy.disable_udp_hole_punching
+            || policy.disable_sym_hole_punching
+            || policy.disable_p2p
+        {
+            data.sym_to_cone_client.clear_history();
+        }
         let mut candidates = data.peer_source.candidates().await;
         let book = data.peer_source.punches();
         book.retain(candidates.iter().map(|c| c.peer_id));
@@ -699,6 +719,7 @@ where
         let mut changed = super::super::diagnostics::PunchPolicy::changes(source.policies());
         let id = item.dst_peer_id;
         let before = source.enhanced_udp_punch(id);
+        let reset = data.clone();
         tokio::spawn(async move {
             let work = async move {
                 #[cfg(test)] // CDE-LAB
@@ -727,6 +748,10 @@ where
                             || (item.paired.is_some() && flags.disable_p2p)
                             || before != source.enhanced_udp_punch(id)
                             || flags.disable_sym_hole_punching != disable_sym_hole_punching {
+                            if event.is_err() || flags.disable_p2p || flags.disable_udp_hole_punching
+                                || flags.disable_sym_hole_punching || (source.allow_punch(id, "udp") && before != source.enhanced_udp_punch(id)) {
+                                reset.sym_to_cone_client.clear_history();
+                            }
                             return Ok(());
                         }
                     }

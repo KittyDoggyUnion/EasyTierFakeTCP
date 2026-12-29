@@ -205,11 +205,14 @@ pub(super) type ClassifiedUdpSessionRegistry =
 pub(super) type ClassifiedUdpSessionAccepts =
     DashMap<UdpSessionProtocol, Arc<ClassifiedUdpSessionAccept>>;
 pub(super) type PendingUdpSessionConnects = DashMap<u32, PendingUdpSessionConnect>;
+// Only repeated, valid packets from the first endpoint count as evidence.
+// Cap at two: one lost reply may be replaced, without amplifying a singleton.
+type ObservedSource = Option<(SocketAddr, u8)>;
 pub(super) type UdpHolePunchObserverMap = DashMap<u32, UdpHolePunchObserverEntry>;
 
 #[derive(Debug)]
 pub(super) struct UdpHolePunchObserverEntry {
-    pub(super) source: Arc<watch::Sender<Option<SocketAddr>>>,
+    pub(super) source: Arc<watch::Sender<ObservedSource>>,
     // Only unclaimed listener-selection registrations expire here. Once an RPC
     // takes the observer, its guard owns cleanup through completion/cancellation.
     expires_at: Option<Instant>,
@@ -259,9 +262,29 @@ impl UdpHolePunchObserverRegistry {
     }
 
     pub fn observe(&self, transaction_id: u32) -> io::Result<UdpHolePunchObserver> {
+        self.observe_inner(transaction_id, true)
+    }
+
+    /// A symmetric request has no prior reservation. Never claim a prepared
+    /// cone transaction, even on the unlikely event of a transaction collision.
+    pub(crate) fn observe_fresh(&self, transaction_id: u32) -> io::Result<UdpHolePunchObserver> {
+        self.observe_inner(transaction_id, false)
+    }
+
+    fn observe_inner(
+        &self,
+        transaction_id: u32,
+        claim_prepared: bool,
+    ) -> io::Result<UdpHolePunchObserver> {
         self.ensure_running()?;
         let sender = match self.observers.entry(transaction_id) {
             dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+                if !claim_prepared {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "reserved UDP hole-punch transaction",
+                    ));
+                }
                 let Some(deadline) = entry.get_mut().expires_at.take() else {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -303,12 +326,16 @@ impl UdpHolePunchObserverRegistry {
 pub struct UdpHolePunchObserver {
     pub(super) transaction_id: u32,
     pub(super) observers: Arc<UdpHolePunchObserverMap>,
-    pub(super) sender: Weak<watch::Sender<Option<SocketAddr>>>,
-    pub(super) source: watch::Receiver<Option<SocketAddr>>,
+    pub(super) sender: Weak<watch::Sender<ObservedSource>>,
+    pub(super) source: watch::Receiver<ObservedSource>,
 }
 
 impl UdpHolePunchObserver {
     pub fn source_addr(&self) -> Option<SocketAddr> {
+        self.source_evidence().map(|(addr, _)| addr)
+    }
+
+    pub(crate) fn source_evidence(&self) -> Option<(SocketAddr, u8)> {
         *self.source.borrow()
     }
 

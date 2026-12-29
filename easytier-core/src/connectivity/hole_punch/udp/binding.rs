@@ -408,6 +408,23 @@ where
     P: UdpHolePunchPeerSource + 'static,
 {
     type Socket = HostUdpSocket<H>;
+    async fn prediction_source(&self, server: SocketAddr) -> Option<std::net::Ipv4Addr> {
+        let addr = self
+            .host
+            .local_addr_for_remote(
+                server,
+                self.socket_context.clone().with_ip_version(IpVersion::V4),
+            )
+            .await
+            .ok()?;
+        if self.peer_source.is_local_virtual_ip(&addr.ip()) {
+            return None;
+        }
+        match addr.ip() {
+            IpAddr::V4(ip) => Some(ip),
+            _ => None,
+        }
+    }
     fn paired_allowed(&self, peer: crate::config::PeerId) -> bool {
         let flags = self.peer_source.p2p_policy_flags();
         !flags.disable_p2p

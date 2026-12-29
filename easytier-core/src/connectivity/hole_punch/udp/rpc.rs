@@ -560,11 +560,12 @@ where
         input: SendPunchPacketHardSymRequest,
     ) -> rpc_types::error::Result<SendPunchPacketHardSymResponse> {
         self.check_caller(&controller)?;
-        let response = UdpHolePunchInbound::send_punch_packet_hard_sym(
-            self,
-            hard_symmetric_request_from_rpc(input)?,
-        )
-        .await
+        let request = hard_symmetric_request_from_rpc(input)?;
+        let response = if let Some(peer) = controller.source_peer_id() {
+            self.inner.send_hard_for(Some(peer), request).await
+        } else {
+            UdpHolePunchInbound::send_punch_packet_hard_sym(self, request).await
+        }
         .map_err(signal_error_to_rpc_error)?;
 
         Ok(hard_symmetric_response_to_rpc(response))
@@ -576,11 +577,12 @@ where
         input: SendPunchPacketEasySymRequest,
     ) -> rpc_types::error::Result<Void> {
         self.check_caller(&controller)?;
-        UdpHolePunchInbound::send_punch_packet_easy_sym(
-            self,
-            easy_symmetric_request_from_rpc(input)?,
-        )
-        .await
+        let request = easy_symmetric_request_from_rpc(input)?;
+        if let Some(peer) = controller.source_peer_id() {
+            self.inner.send_easy_for(Some(peer), request).await
+        } else {
+            UdpHolePunchInbound::send_punch_packet_easy_sym(self, request).await
+        }
         .map_err(signal_error_to_rpc_error)?;
 
         Ok(Void::default())

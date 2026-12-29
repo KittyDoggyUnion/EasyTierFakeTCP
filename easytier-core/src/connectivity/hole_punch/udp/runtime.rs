@@ -319,6 +319,10 @@ pub trait UdpHolePunchPeerSource: super::super::diagnostics::PunchSource + Send 
 
 #[async_trait]
 pub trait UdpHolePunchRuntime: Send + Sync + 'static {
+    /// Current route identity, not an Internet address to try.
+    async fn prediction_source(&self, _server: SocketAddr) -> Option<Ipv4Addr> {
+        None
+    }
     async fn paired_route(&self, _peer: PeerId) -> Option<super::paired::Route> {
         None
     }

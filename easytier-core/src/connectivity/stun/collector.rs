@@ -62,6 +62,12 @@ pub trait StunInfoProvider: Send + Sync {
         None
     }
 
+    /// Subset of normal fallback addresses corroborated by a successful
+    /// UDP observation in this generation. Older providers opt out.
+    fn udp_prediction_egresses(&self, _observed_at: i64) -> Vec<Ipv4Addr> {
+        Vec::new()
+    }
+
     /// Responding UDP STUN destinations, with priority for distinct IPv4 egresses.
     fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
         Vec::new()
@@ -537,6 +543,43 @@ where
         ))
     }
 
+    fn udp_prediction_egresses(&self, observed_at: i64) -> Vec<Ipv4Addr> {
+        use crate::proto::common::nat_probe::State;
+        let guard = self.udp_nat_test_result.read().unwrap();
+        if observed_at <= 0
+            || guard.status.state() != State::Success
+            || guard.status.observed_at != observed_at
+            || guard.status.last_success_at != observed_at
+            || !(0..=90).contains(&unix_timestamp().saturating_sub(observed_at))
+        {
+            return Vec::new();
+        }
+        let Some(result) = guard.result.as_ref() else {
+            return Vec::new();
+        };
+        result
+            .stun_resps
+            .iter()
+            .filter_map(|response| {
+                let SocketAddr::V4(v4) = response.mapped_socket_addr? else {
+                    return None;
+                };
+                let ip = *v4.ip();
+                (response.recv_from_addr == response.stun_server_addr
+                    && v4.port() >= 1024
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_loopback()
+                    && !ip.is_broadcast()
+                    && !ip.is_private()
+                    && !ip.is_link_local())
+                .then_some(ip)
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .take(4)
+            .collect()
+    }
     fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
         let guard = self.udp_nat_test_result.read().unwrap();
         let Some(result) = guard.result.as_ref() else {
@@ -967,6 +1010,64 @@ mod tests {
 
         assert_eq!(collector.udp_socket_context, udp_context);
         assert_eq!(collector.tcp_socket_context, tcp_context);
+    }
+
+    #[tokio::test]
+    async fn only_current_and_successful_udp_sources_qualify_as_egresses() {
+        let collector = StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            vec!["192.0.2.1:3478".into(), "192.0.2.2:3478".into()],
+            vec!["192.0.2.3:3478".into()],
+            Vec::new(),
+        );
+        let initial = collector.get_stun_info();
+        assert_eq!(initial.tcp_probe.unwrap().observed_at, 0);
+        let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = collector.get_stun_info();
+                if status.udp_probe.unwrap().observed_at > 0
+                    && status.tcp_probe.unwrap().observed_at > 0
+                {
+                    break status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        use crate::proto::common::nat_probe::State;
+        let at = snapshot.udp_probe.unwrap().observed_at;
+        assert_eq!(
+            collector.udp_prediction_egresses(at),
+            vec![Ipv4Addr::new(198, 51, 100, 10)]
+        );
+        assert!(collector.udp_prediction_egresses(at + 1).is_empty());
+        assert!(collector.udp_prediction_egresses(0).is_empty());
+        {
+            let mut g = collector.udp_nat_test_result.write().unwrap();
+            let result = g.result.as_mut().unwrap();
+            for resp in &mut result.stun_resps {
+                resp.recv_from_addr = ([192, 0, 2, 199], 3478).into();
+            }
+        }
+        assert!(collector.udp_prediction_egresses(at).is_empty());
+        {
+            let mut g = collector.udp_nat_test_result.write().unwrap();
+            for resp in &mut g.result.as_mut().unwrap().stun_resps {
+                resp.recv_from_addr = resp.stun_server_addr;
+            }
+            g.status.state = State::Failed as i32;
+        }
+        assert!(collector.udp_prediction_egresses(at).is_empty());
+        {
+            let mut g = collector.udp_nat_test_result.write().unwrap();
+            g.status.state = State::Success as i32;
+            g.status.observed_at = at - 91;
+            g.status.last_success_at = at - 91;
+        }
+        assert!(collector.udp_prediction_egresses(at - 91).is_empty());
     }
 
     #[tokio::test]

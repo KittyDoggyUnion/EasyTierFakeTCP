@@ -676,7 +676,7 @@ async fn prepared_hole_punch_keeps_source_until_rpc_claims_it() {
     socket.incoming_notify.notify_one();
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if *registry.observers.get(&0).unwrap().source.borrow() == Some(peer_addr) {
+            if *registry.observers.get(&0).unwrap().source.borrow() == Some((peer_addr, 1)) {
                 break;
             }
             tokio::task::yield_now().await;
@@ -2862,4 +2862,40 @@ fn stun_classifier_requires_cookie_and_stun_bits() {
     stun[0] = 0xC0;
     assert!(!is_stun_packet(&stun));
     assert!(!is_stun_packet(&stun[..UDP_TUNNEL_HEADER_SIZE - 1]));
+}
+
+#[tokio::test]
+async fn observed_credits_only_count_repeated_packets_from_the_same_source() {
+    let socket = Arc::new(AutoSackVirtualUdpSocket::new(
+        ([127, 0, 0, 1], 12000).into(),
+    ));
+    let layer = UdpSessionLayer::new(socket.clone());
+    let registry = layer.hole_punch_observers();
+    let observer = registry.observe_fresh(42).unwrap();
+    let first: SocketAddr = ([198, 51, 100, 1], 33333).into();
+    let other: SocketAddr = ([198, 51, 100, 1], 44444).into();
+    // A distinct transaction acts as a barrier on the single receive loop.
+    for (n, (from, expected)) in [(first, 1), (other, 1), (first, 2), (first, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        let tid = 100 + n as u32;
+        let mut barrier = registry.observe(tid).unwrap();
+        for (id, src) in [(42, from), (tid, first)] {
+            socket.incoming.lock().unwrap().push_back((
+                crate::packet::new_hole_punch_packet(id, crate::packet::HOLE_PUNCH_PACKET_BODY_LEN)
+                    .into_bytes()
+                    .to_vec(),
+                src,
+            ));
+        }
+        socket.incoming_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), barrier.wait_for_source_addr())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observer.source_evidence(), Some((first, expected)));
+        assert_eq!(observer.source_addr(), Some(first));
+    }
+    assert!(socket.sent().is_empty());
 }

@@ -202,7 +202,7 @@ impl<R: UdpHolePunchRuntime, S: UdpHolePunchSignaling + 'static> UdpBothEasySymP
                 tid,
                 target,
                 || now.elapsed() < budget,
-                true,
+                Priming::KeepAlive,
                 PeerAdmission { peer, sink },
             ),
         )

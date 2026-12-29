@@ -14,6 +14,10 @@ impl BackOff {
         }
     }
 
+    pub(super) fn next_delay_ms(&self) -> u64 {
+        self.backoffs_ms[self.current_idx]
+    }
+
     pub fn next_backoff(&mut self) -> u64 {
         let backoff = self.backoffs_ms[self.current_idx];
         self.current_idx = (self.current_idx + 1).min(self.backoffs_ms.len() - 1);

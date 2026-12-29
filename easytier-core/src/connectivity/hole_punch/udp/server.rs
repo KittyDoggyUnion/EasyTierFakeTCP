@@ -35,6 +35,29 @@ use super::{
 };
 
 const MAX_K1_FOR_RANDOM_HARD_SYM: u32 = 180;
+// A predicted punch uses the same TID in two passes 200ms apart. One
+// listener may retain at most one unspent registration, not a receive task.
+const NEXT_WINDOW_GRACE: Duration = Duration::from_secs(1);
+
+struct SymmetricSource {
+    owner: crate::config::PeerId,
+    tid: u32,
+    updated: Instant,
+    used: u8,
+    observer: crate::socket::udp::UdpHolePunchObserver,
+}
+
+impl SymmetricSource {
+    fn expire(slot: &mut Option<Self>) {
+        if slot
+            .as_ref()
+            .is_some_and(|p| p.updated.elapsed() >= NEXT_WINDOW_GRACE)
+        {
+            *slot = None;
+        }
+    }
+}
+
 // Selection precedes local socket/STUN preparation. Match the listener's
 // selection lifetime so abandoned preparations expire without per-RPC tasks.
 const PREPARED_CONE_PUNCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -143,19 +166,116 @@ where
         UdpHolePunchSignalError::RemoteRejected(error.to_string())
     }
 
+    pub(super) async fn send_hard_for(
+        &self,
+        peer: Option<crate::config::PeerId>,
+        request: SendPunchPacketHardSym,
+    ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
+        let _admission = self.admit().await?;
+        let _locked = self
+            .sym_punch_lock
+            .try_lock()
+            .map_err(|_| Self::busy_signal_error())?;
+        self.send_punch_packet_hard_sym_inner(peer, request)
+            .await
+            .map_err(Self::anyhow_to_signal_error)
+    }
+
+    pub(super) async fn send_easy_for(
+        &self,
+        peer: Option<crate::config::PeerId>,
+        request: SendPunchPacketEasySym,
+    ) -> Result<(), UdpHolePunchSignalError> {
+        let _admission = self.admit().await?;
+        let _locked = self
+            .sym_punch_lock
+            .try_lock()
+            .map_err(|_| Self::busy_signal_error())?;
+        self.send_punch_packet_easy_sym_inner(peer, request)
+            .await
+            .map_err(Self::anyhow_to_signal_error)
+    }
+
+    // No extra listener or background receiver. The untrusted observed source
+    // can replace a redundant datagram per observation; it cannot establish a session.
+    fn reply_allowed(&self, peer: Option<crate::config::PeerId>) -> bool {
+        peer.is_some_and(|id| {
+            !self.stopping.load(Ordering::Acquire)
+                && self.common.runtime.paired_allowed(id)
+                && !self.common.runtime.paired_connected(id)
+        })
+    }
+
+    async fn symmetric_listener(
+        &self,
+        peer: Option<crate::config::PeerId>,
+        mapped: SocketAddr,
+        tid: u32,
+    ) -> anyhow::Result<(
+        Arc<UdpPunchListenerRecord<R::Socket>>,
+        Option<SymmetricSource>,
+    )> {
+        let listeners = self.common.listeners.lock().await;
+        let listener = listeners
+            .iter()
+            .find(|l| l.mapped_addr == mapped && l.running.load())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("symmetric request failed to find listener"))?;
+        let Some(owner) = peer.filter(|_| self.reply_allowed(peer)) else {
+            return Ok((listener, None));
+        };
+        let source = {
+            let mut paused = listener.next_window.lock().unwrap();
+            SymmetricSource::expire(&mut paused);
+            if paused
+                .as_ref()
+                .is_some_and(|p| p.owner == owner && p.tid == tid)
+            {
+                paused.take()
+            } else {
+                listener
+                    .hole_punch_observers
+                    .observe_fresh(tid)
+                    .ok()
+                    .map(|observer| SymmetricSource {
+                        owner,
+                        tid,
+                        used: 0,
+                        updated: Instant::now(),
+                        observer,
+                    })
+            }
+        };
+        Ok((listener, source))
+    }
+
+    fn next_reply(&self, tracker: &mut Option<SymmetricSource>) -> Option<SocketAddr> {
+        let state = tracker.as_mut()?;
+        let (source, count) = state.observer.source_evidence()?;
+        if state.used >= count {
+            return None;
+        }
+        if !returnable(source) || !self.reply_allowed(Some(state.owner)) {
+            tracker.take();
+            return None;
+        }
+        state.used += 1;
+        if state.used == 2 {
+            tracker.take();
+        }
+        Some(source)
+    }
+
     async fn send_punch_packet_easy_sym_inner(
         &self,
+        peer: Option<crate::config::PeerId>,
         request: SendPunchPacketEasySym,
     ) -> anyhow::Result<()> {
         tracing::info!("send_punch_packet_easy_sym start");
 
-        let listener = self
-            .common
-            .find_listener(&request.listener_mapped_addr)
-            .await
-            .ok_or(anyhow::anyhow!(
-                "send_punch_packet_easy_sym failed to find listener"
-            ))?;
+        let (listener, mut reply) = self
+            .symmetric_listener(peer, request.listener_mapped_addr, request.transaction_id)
+            .await?;
 
         if request.public_ips.is_empty() {
             tracing::warn!("send_punch_packet_easy_sym got zero len public ip");
@@ -197,14 +317,26 @@ where
         for _ in 0..2 {
             send_symmetric_hole_punch_packet(
                 &ports,
-                listener.clone(),
+                listener.get_socket(),
                 request.transaction_id,
                 &request.public_ips,
-                0,
-                ports.len(),
+                SymmetricPass::Window {
+                    enhanced: self.reply_allowed(peer),
+                },
+                &mut || self.next_reply(&mut reply),
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet")?;
+        }
+        // Only successful, short window RPCs can leave a registration.
+        // Errors, cancellation and long random punches drop their observer.
+        if let Some(mut entry) = reply
+            && entry.used == 0
+            && self.reply_allowed(peer)
+            && listener.running.load()
+        {
+            entry.updated = Instant::now();
+            *listener.next_window.lock().unwrap() = Some(entry);
         }
 
         Ok(())
@@ -212,17 +344,14 @@ where
 
     async fn send_punch_packet_hard_sym_inner(
         &self,
+        peer: Option<crate::config::PeerId>,
         request: SendPunchPacketHardSym,
     ) -> anyhow::Result<SendPunchPacketHardSymResponse> {
         tracing::info!("try_punch_symmetric start");
 
-        let listener = self
-            .common
-            .find_listener(&request.listener_mapped_addr)
-            .await
-            .ok_or(anyhow::anyhow!(
-                "send_punch_packet_for_cone failed to find listener"
-            ))?;
+        let (listener, mut reply) = self
+            .symmetric_listener(peer, request.listener_mapped_addr, request.transaction_id)
+            .await?;
 
         if request.public_ips.is_empty() {
             tracing::warn!("try_punch_symmetric got zero len public ip");
@@ -240,11 +369,14 @@ where
         for _ in 0..2 {
             next_port_index = send_symmetric_hole_punch_packet(
                 &self.shuffled_port_vec,
-                listener.clone(),
+                listener.get_socket(),
                 request.transaction_id,
                 &request.public_ips,
-                last_port_index,
-                max_k2 as usize,
+                SymmetricPass::Random {
+                    offset: last_port_index,
+                    count: max_k2 as usize,
+                },
+                &mut || self.next_reply(&mut reply),
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet randomly")?;
@@ -307,28 +439,14 @@ where
         &self,
         request: SendPunchPacketHardSym,
     ) -> Result<SendPunchPacketHardSymResponse, UdpHolePunchSignalError> {
-        let _admission = self.admit().await?;
-        let _locked = self
-            .sym_punch_lock
-            .try_lock()
-            .map_err(|_| Self::busy_signal_error())?;
-        self.send_punch_packet_hard_sym_inner(request)
-            .await
-            .map_err(Self::anyhow_to_signal_error)
+        self.send_hard_for(None, request).await
     }
 
     async fn send_punch_packet_easy_sym(
         &self,
         request: SendPunchPacketEasySym,
     ) -> Result<(), UdpHolePunchSignalError> {
-        let _admission = self.admit().await?;
-        let _locked = self
-            .sym_punch_lock
-            .try_lock()
-            .map_err(|_| Self::busy_signal_error())?;
-        self.send_punch_packet_easy_sym_inner(request)
-            .await
-            .map_err(Self::anyhow_to_signal_error)
+        self.send_easy_for(None, request).await
     }
 
     async fn send_punch_packet_both_easy_sym(
@@ -399,6 +517,7 @@ where
                     while index < listeners.len() {
                         let listener = &listeners[index];
                         listener.hole_punch_observers.expire_prepared();
+                        SymmetricSource::expire(&mut listener.next_window.lock().unwrap());
                         let active = listener.last_active_time.load().elapsed().as_secs() < 40
                             || listener.last_select_time.load().elapsed().as_secs() < 30;
                         if active {
@@ -476,6 +595,7 @@ where
         }
     }
 
+    #[cfg(test)]
     pub async fn find_listener(&self, addr: &SocketAddr) -> Option<Arc<R::Socket>> {
         let listeners = self.listeners.lock().await;
 
@@ -616,6 +736,7 @@ where
 struct UdpPunchListenerRecord<S> {
     socket: Arc<S>,
     hole_punch_observers: crate::socket::udp::UdpHolePunchObserverRegistry,
+    next_window: std::sync::Mutex<Option<SymmetricSource>>,
     tasks: Mutex<JoinSet<()>>,
     connection_tasks: Arc<Mutex<JoinSet<()>>>,
     running: Arc<AtomicCell<bool>>,
@@ -692,6 +813,7 @@ where
         Self {
             socket,
             hole_punch_observers,
+            next_window: Default::default(),
             tasks: Mutex::new(tasks),
             connection_tasks,
             running,
@@ -725,6 +847,7 @@ where
     }
 
     async fn stop(&self) {
+        self.next_window.lock().unwrap().take();
         let mut tasks = self.tasks.lock().await;
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
@@ -831,33 +954,93 @@ where
     Ok(())
 }
 
-#[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(ports, udp))]
-pub async fn send_symmetric_hole_punch_packet<S>(
+// A raw packet can be spoofed. Never redirect to special-use addresses,
+// privileged ports, or anything except the fresh IPv4 source on this socket.
+fn returnable(source: SocketAddr) -> bool {
+    let SocketAddr::V4(v4) = source else {
+        return false;
+    };
+    let ip = v4.ip();
+    let [a, b, c, _] = ip.octets();
+    v4.port() >= 1024
+        && (1..224).contains(&a)
+        && !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_documentation()
+        && !matches!(
+            (a, b, c),
+            (100, 64..=127, _) | (198, 18..=19, _) | (192, 0, 0) | (192, 88, 99)
+        )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SymmetricPass {
+    Window { enhanced: bool },
+    Random { offset: usize, count: usize },
+}
+
+#[tracing::instrument(err, ret(level = tracing::Level::DEBUG), skip(ports, udp, reply))]
+async fn send_symmetric_hole_punch_packet<S>(
     ports: &[u16],
     udp: Arc<S>,
     transaction_id: u32,
     public_ips: &[Ipv4Addr],
-    port_start_idx: usize,
-    max_packets: usize,
+    pass: SymmetricPass,
+    reply: &mut (impl FnMut() -> Option<SocketAddr> + Send),
 ) -> anyhow::Result<usize>
 where
     S: VirtualUdpSocket + 'static,
 {
     tracing::debug!("sending hard symmetric hole punching packet");
     let mut sent_packets = 0;
-    let mut cur_port_idx = port_start_idx;
+    let (mut cur_port_idx, max_packets, compensate) = match pass {
+        SymmetricPass::Random { offset, count } => (offset, count, false),
+        SymmetricPass::Window { enhanced } => (
+            0,
+            ports.len(),
+            enhanced && ports.len() <= 16 && public_ips.len() == 1,
+        ),
+    };
+    let mut group = Instant::now();
     while sent_packets < max_packets {
         let port = ports[cur_port_idx % ports.len()];
         for pub_ip in public_ips {
             let addr = SocketAddr::V4(SocketAddrV4::new(*pub_ip, port));
-            for _ in 0..3 {
-                let packet = new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN);
-                udp.send_to(&packet.into_bytes(), addr).await?;
+            for copy in 0..3 {
+                let packet =
+                    new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+                if copy == 2
+                    && let Some(source) = reply().filter(|s| *s != addr)
+                {
+                    // The credit is consumed even on error. A failed refinement
+                    // must not reject the original request or add another retry.
+                    let sent = udp.send_to(&packet, source).await.is_ok();
+                    tracing::debug!(sent, "UDP symmetric observed-source reply");
+                } else {
+                    udp.send_to(&packet, addr).await?;
+                }
             }
             sent_packets += 1;
         }
         cur_port_idx = cur_port_idx.wrapping_add(1);
-        crate::foundation::time::sleep(Duration::from_millis(1)).await;
+        // A 1ms wait may wake much later on a coarse host timer. Charge that
+        // delay against just four positions. Never accumulate a whole-window
+        // burst, and retain the original cadence on the random path.
+        if compensate {
+            let tick = ((cur_port_idx - 1) % 4 + 1) as u64;
+            let delay = Duration::from_millis(tick).saturating_sub(group.elapsed());
+            if delay.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                crate::foundation::time::sleep(delay).await;
+            }
+            if tick == 4 {
+                group = Instant::now();
+            }
+        } else {
+            crate::foundation::time::sleep(Duration::from_millis(1)).await;
+        }
     }
     Ok(cur_port_idx % ports.len())
 }
@@ -1212,6 +1395,13 @@ mod tests {
 
     #[async_trait]
     impl UdpHolePunchRuntime for MockRuntime {
+        fn paired_allowed(&self, peer: crate::config::PeerId) -> bool {
+            matches!(peer, 42 | 44 | 45)
+        }
+        fn paired_connected(&self, peer: crate::config::PeerId) -> bool {
+            peer == 44
+        }
+
         type Socket = MockSocket;
 
         async fn bind_udp(&self, _options: UdpBindOptions) -> anyhow::Result<Arc<Self::Socket>> {
@@ -1772,14 +1962,17 @@ mod tests {
             );
             server.common.select_listener(false, false).await.unwrap();
             let result = server
-                .send_punch_packet_easy_sym_inner(SendPunchPacketEasySym {
-                    listener_mapped_addr,
-                    public_ips: public_ips.clone(),
-                    transaction_id: 9,
-                    base_port_num,
-                    max_port_num,
-                    is_incremental,
-                })
+                .send_punch_packet_easy_sym_inner(
+                    None,
+                    SendPunchPacketEasySym {
+                        listener_mapped_addr,
+                        public_ips: public_ips.clone(),
+                        transaction_id: 9,
+                        base_port_num,
+                        max_port_num,
+                        is_incremental,
+                    },
+                )
                 .await;
             assert_eq!(result.is_ok(), !expected_ports.is_empty());
             let sent = socket.sent.lock().await;
@@ -1814,14 +2007,17 @@ mod tests {
             Ipv4Addr::new(198, 51, 100, 2),
         ];
         server
-            .send_punch_packet_easy_sym_inner(SendPunchPacketEasySym {
-                listener_mapped_addr,
-                public_ips: public_ips.clone(),
-                transaction_id: 9,
-                base_port_num: 10000,
-                max_port_num: 50,
-                is_incremental: true,
-            })
+            .send_punch_packet_easy_sym_inner(
+                None,
+                SendPunchPacketEasySym {
+                    listener_mapped_addr,
+                    public_ips: public_ips.clone(),
+                    transaction_id: 9,
+                    base_port_num: 10000,
+                    max_port_num: 50,
+                    is_incremental: true,
+                },
+            )
             .await
             .unwrap();
 
@@ -1846,8 +2042,11 @@ mod tests {
             socket.clone(),
             9,
             &[Ipv4Addr::new(198, 51, 100, 1)],
-            1,
-            2,
+            SymmetricPass::Random {
+                offset: 1,
+                count: 2,
+            },
+            &mut || None,
         )
         .await
         .unwrap();
@@ -1874,8 +2073,11 @@ mod tests {
             socket.clone(),
             9,
             &[Ipv4Addr::new(198, 51, 100, 1)],
-            0,
-            1,
+            SymmetricPass::Random {
+                offset: 0,
+                count: 1,
+            },
+            &mut || None,
         )
         .await
         .unwrap_err();
@@ -1915,5 +2117,266 @@ mod tests {
             .unwrap();
         assert!(busy_response.is_busy);
         assert!(busy_response.base_mapped_addr.is_none());
+    }
+
+    #[test]
+    fn observed_return_excludes_special_addresses_and_services() {
+        for addr in [
+            "0.1.2.3:40000",
+            "10.0.0.1:40000",
+            "100.64.1.1:40000",
+            "100.127.255.255:40000",
+            "127.0.0.1:40000",
+            "169.254.1.2:40000",
+            "172.16.1.1:40000",
+            "192.168.0.1:40000",
+            "192.0.0.1:40000",
+            "192.0.2.1:40000",
+            "192.88.99.1:40000",
+            "198.18.0.1:40000",
+            "198.19.0.1:40000",
+            "224.0.0.1:40000",
+            "254.1.2.3:40000",
+            "255.255.255.255:5000",
+            "[::1]:40000",
+            "[::ffff:1.2.3.4]:40000",
+            "1.2.3.4:0",
+            "1.2.3.4:1023",
+        ] {
+            assert!(!returnable(addr.parse().unwrap()), "{addr}");
+        }
+        assert!(returnable("1.2.3.4:1024".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn symmetric_rpc_only_spends_one_copy_on_a_fresh_source() {
+        for (peer, correct, eligible) in [
+            (Some(42), true, true),
+            (Some(42), false, false),
+            (None, true, false),
+            (Some(43), true, false),
+            (Some(44), true, false),
+        ] {
+            let l = listener(10101, Vec::new());
+            let socket = l.socket.clone();
+            let mapped = l.mapped_addr;
+            let registry = l.hole_punch_observers.clone();
+            let server = UdpHolePunchServer::new(
+                Arc::new(MockRuntime::new(vec![l])),
+                mock_stun(),
+                Arc::new(MockSink::default()),
+                UdpSymPunchLock::default(),
+            );
+            server.start().await;
+            server.common.select_listener(false, false).await.unwrap();
+            let req = SendPunchPacketEasySym {
+                listener_mapped_addr: mapped,
+                public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
+                transaction_id: 1234,
+                base_port_num: 12000,
+                max_port_num: 16,
+                is_incremental: true,
+            };
+            // MockSocket stores datagrams in memory. No network addresses are dialed.
+            let real = SocketAddr::from(([1, 2, 3, 4], 44112));
+            let stray = SocketAddr::from(([1, 2, 3, 5], 44113));
+            let inject = async {
+                loop {
+                    if !socket.sent.lock().await.is_empty() {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let pkt = |tid| {
+                    new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+                        .into_bytes()
+                        .to_vec()
+                };
+                socket.incoming.lock().unwrap().extend([
+                    (vec![0; 3], stray),
+                    (pkt(1235), stray),
+                    (pkt(if correct { 1234 } else { 88 }), real),
+                ]);
+                socket.incoming_notify.notify_one();
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(server.send_easy_for(peer, req), inject)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            let sent = socket.sent.lock().await;
+            assert_eq!(sent.len(), 96);
+            assert_eq!(
+                sent.iter().filter(|v| v.1 == real).count(),
+                usize::from(eligible)
+            );
+            assert!(!sent.iter().any(|v| v.1 == stray));
+            for p in 12001..=12016 {
+                assert!(sent.iter().filter(|v| v.1.port() == p).count() >= 5);
+            }
+            drop(sent);
+            assert_eq!(
+                registry.observe_fresh(1234).is_ok(),
+                correct || peer != Some(42)
+            );
+            server.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn symmetric_observer_is_exclusive_stoppable_and_cancellation_safe() {
+        let l = listener(10102, Vec::new());
+        let registry = l.hole_punch_observers.clone();
+        let mapped = l.mapped_addr;
+        let socket = l.socket.clone();
+        let server = UdpHolePunchServer::new(
+            Arc::new(MockRuntime::new(vec![l])),
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+        server.common.select_listener(false, false).await.unwrap();
+        registry.prepare(45, Duration::from_secs(1)).unwrap();
+        assert!(registry.observe_fresh(45).is_err());
+        let (_, mut collision) = server
+            .symmetric_listener(Some(42), mapped, 45)
+            .await
+            .unwrap();
+        assert!(server.next_reply(&mut collision).is_none());
+        let cone = registry.observe(45).unwrap();
+        assert!(registry.observe_fresh(45).is_err());
+        drop(cone);
+        let (_, mut one) = server
+            .symmetric_listener(Some(42), mapped, 45)
+            .await
+            .unwrap();
+        assert!(registry.observe_fresh(45).is_err());
+        let source = SocketAddr::from(([1, 2, 3, 4], 45001));
+        socket.incoming.lock().unwrap().push_back((
+            new_hole_punch_packet(45, HOLE_PUNCH_PACKET_BODY_LEN)
+                .into_bytes()
+                .to_vec(),
+            source,
+        ));
+        socket.incoming_notify.notify_one();
+        server.begin_stop();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !socket.incoming.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(server.next_reply(&mut one).is_none());
+        drop(one);
+        assert!(registry.observe_fresh(45).is_ok());
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn hard_symmetric_observer_drops_with_cancelled_request() {
+        let l = listener(10103, Vec::new());
+        let registry = l.hole_punch_observers.clone();
+        let mapped = l.mapped_addr;
+        let socket = l.socket.clone();
+        let server = UdpHolePunchServer::new(
+            Arc::new(MockRuntime::new(vec![l])),
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        server.start().await;
+        server.common.select_listener(false, false).await.unwrap();
+        {
+            let future = server.send_hard_for(
+                Some(42),
+                SendPunchPacketHardSym {
+                    listener_mapped_addr: mapped,
+                    public_ips: vec![Ipv4Addr::new(198, 51, 100, 2)],
+                    transaction_id: 22,
+                    round: 5,
+                    port_index: 0,
+                },
+            );
+            tokio::pin!(future);
+            tokio::select! {
+                biased;
+                _=&mut future=>panic!("hard transaction unexpectedly ended"),
+                _=async {while socket.sent.lock().await.is_empty(){tokio::task::yield_now().await;}}=>{}
+            }
+            assert!(registry.observe_fresh(22).is_err());
+        }
+        assert!(registry.observe_fresh(22).is_ok());
+        assert!(server.sym_punch_lock.try_lock().is_ok());
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn next_window_matches_the_same_peer_listener_and_tid_only() {
+        let l = listener(10104, Vec::new());
+        let mapped = l.mapped_addr;
+        let registry = l.hole_punch_observers.clone();
+        let socket = l.socket.clone();
+        let srv = UdpHolePunchServer::new(
+            Arc::new(MockRuntime::new(vec![l])),
+            mock_stun(),
+            Arc::new(MockSink::default()),
+            UdpSymPunchLock::default(),
+        );
+        srv.start().await;
+        srv.common.select_listener(false, false).await.unwrap();
+        let request = SendPunchPacketEasySym {
+            listener_mapped_addr: mapped,
+            public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
+            transaction_id: 50,
+            base_port_num: 11000,
+            max_port_num: 2,
+            is_incremental: true,
+        };
+        srv.send_easy_for(Some(42), request.clone()).await.unwrap();
+        assert!(registry.observe_fresh(50).is_err());
+        let a = SocketAddr::from(([1, 2, 3, 4], 45111));
+        let mut barrier = registry.observe(51).unwrap();
+        for tid in [50, 51] {
+            socket.incoming.lock().unwrap().push_back((
+                new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+                    .into_bytes()
+                    .to_vec(),
+                a,
+            ));
+        }
+        socket.incoming_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), barrier.wait_for_source_addr())
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, mut other) = srv.symmetric_listener(Some(45), mapped, 50).await.unwrap();
+        assert!(srv.next_reply(&mut other).is_none());
+        let (_, mut changed) = srv.symmetric_listener(Some(42), mapped, 52).await.unwrap();
+        assert!(srv.next_reply(&mut changed).is_none());
+        assert!(
+            srv.symmetric_listener(Some(42), ([192, 0, 2, 1], 30000).into(), 50)
+                .await
+                .is_err()
+        );
+        srv.send_easy_for(Some(42), request.clone()).await.unwrap();
+        let sent = socket.sent.lock().await;
+        assert_eq!(sent.len(), 24);
+        assert_eq!(sent.iter().filter(|r| r.1 == a).count(), 1);
+        drop(sent);
+        assert!(registry.observe_fresh(50).is_ok());
+        // A registration with no reply must be unclaimable after the grace
+        // interval even when the periodic listener sweep has not fired yet.
+        srv.send_easy_for(Some(42), request).await.unwrap();
+        let record = srv.common.listeners.lock().await[0].clone();
+        record.next_window.lock().unwrap().as_mut().unwrap().updated =
+            Instant::now() - Duration::from_secs(2);
+        let (_, mut expired) = srv.symmetric_listener(Some(42), mapped, 55).await.unwrap();
+        assert!(srv.next_reply(&mut expired).is_none());
+        assert!(registry.observe_fresh(50).is_ok());
+        assert!(record.next_window.lock().unwrap().is_none());
+        srv.stop().await;
     }
 }

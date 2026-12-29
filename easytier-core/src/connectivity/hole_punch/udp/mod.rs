@@ -1,7 +1,9 @@
+mod adaptive;
 mod binding;
 mod client;
 mod common;
 mod connector;
+mod history;
 #[cfg(test)] // CDE-LAB
 mod lab;
 mod paired;

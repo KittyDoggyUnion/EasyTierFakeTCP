@@ -153,6 +153,15 @@ where
 
     #[instrument(err)]
     pub async fn send_with_all(&self, data: &[u8], addr: SocketAddr) -> anyhow::Result<()> {
+        self.send_copies(data, addr, 3).await
+    }
+
+    pub(super) async fn send_copies(
+        &self,
+        data: &[u8],
+        addr: SocketAddr,
+        copies: u8,
+    ) -> anyhow::Result<()> {
         tracing::info!(?addr, "sending hole punching packet");
 
         let sockets = self
@@ -162,7 +171,7 @@ where
             .collect::<Vec<_>>();
 
         for socket in sockets.iter() {
-            for _ in 0..3 {
+            for _ in 0..copies {
                 socket.send_to(data, addr).await?;
             }
         }

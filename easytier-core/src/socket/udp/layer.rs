@@ -637,12 +637,16 @@ where
             if packet.udp_payload().len() == crate::packet::HOLE_PUNCH_PACKET_BODY_LEN as usize
                 && let Some(observer) = hole_punch_observers.get(&conn_id)
             {
-                observer.source.send_if_modified(|source| {
-                    if source.is_some() {
-                        return false;
+                observer.source.send_if_modified(|source| match source {
+                    None => {
+                        *source = Some((remote_addr, 1));
+                        true
                     }
-                    *source = Some(remote_addr);
-                    true
+                    Some((first, count)) if *first == remote_addr && *count < 2 => {
+                        *count += 1;
+                        true
+                    }
+                    _ => false,
                 });
                 observed = true;
             }
