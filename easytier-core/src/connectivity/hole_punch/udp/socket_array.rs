@@ -32,6 +32,21 @@ impl<S> Debug for PunchedUdpSocket<S> {
     }
 }
 
+struct Candidates<S> {
+    sockets: Vec<PunchedUdpSocket<S>>,
+    // Only an enhanced predicted pass needs to wake a concurrent admission.
+    arrival: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl<S> Default for Candidates<S> {
+    fn default() -> Self {
+        Self {
+            sockets: Vec::new(),
+            arrival: None,
+        }
+    }
+}
+
 pub struct UdpSocketArray<R>
 where
     R: VirtualUdpSocketFactory,
@@ -42,7 +57,7 @@ where
     socket_context: SocketContext,
     tasks: Arc<Mutex<JoinSet<()>>>,
 
-    tid_to_socket: Arc<DashMap<u32, Vec<PunchedUdpSocket<R::Socket>>>>,
+    tid_to_socket: Arc<DashMap<u32, Candidates<R::Socket>>>,
 }
 
 impl<R> UdpSocketArray<R>
@@ -118,11 +133,17 @@ where
                         // The consumer may immediately reuse the socket or rebind its port.
                         drop(socket_map_guard);
                         tracing::debug!(?local_addr, "udp socket recv loop end");
-                        punched.push(PunchedUdpSocket {
+                        punched.sockets.push(PunchedUdpSocket {
                             socket,
                             tid,
                             remote_addr: addr,
                         });
+                        let arrival = punched.arrival.clone();
+                        drop(punched);
+                        // A permit survives the gap between the empty check and select.
+                        if let Some(arrival) = arrival {
+                            arrival.notify_one();
+                        }
                         return;
                     }
                 }
@@ -182,7 +203,12 @@ where
     #[instrument(ret(level = Level::DEBUG))]
     pub fn try_fetch_punched_socket(&self, tid: u32) -> Option<PunchedUdpSocket<R::Socket>> {
         tracing::debug!(?tid, "try fetch punched socket");
-        self.tid_to_socket.get_mut(&tid)?.value_mut().pop()
+        self.tid_to_socket.get_mut(&tid)?.sockets.pop()
+    }
+
+    pub(super) fn observe_predicted_tid(&self, tid: u32) -> Arc<tokio::sync::Notify> {
+        let mut entry = self.tid_to_socket.entry(tid).or_default();
+        entry.arrival.get_or_insert_with(Default::default).clone()
     }
 
     pub fn add_interest_tid(&self, tid: u32) {
@@ -449,5 +475,42 @@ mod tests {
                     .with_context(context.with_ip_version(IpVersion::V4)),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn predicted_notification_is_per_transaction_and_survives_early_arrival() {
+        let array = UdpSocketArray::new(0, Arc::new(MockFactory::new()));
+        let old = array.observe_predicted_tid(7);
+        array.remove_interest_tid(7);
+        let current = array.observe_predicted_tid(7);
+        let other = array.observe_predicted_tid(8);
+        let packet = new_hole_punch_packet(7, HOLE_PUNCH_PACKET_BODY_LEN)
+            .into_bytes()
+            .to_vec();
+        let peer: SocketAddr = ([10, 0, 0, 1], 20001).into();
+        let socket = Arc::new(MockSocket::new(
+            ([127, 0, 0, 1], 9000).into(),
+            vec![(packet, peer)],
+        ));
+        array.add_new_socket(socket).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !array.sockets.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), current.notified())
+            .await
+            .unwrap();
+        assert_eq!(array.try_fetch_punched_socket(7).unwrap().remote_addr, peer);
+        assert!(array.try_fetch_punched_socket(8).is_none());
+        for empty in [old, other, current] {
+            assert!(
+                tokio::time::timeout(std::time::Duration::ZERO, empty.notified())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

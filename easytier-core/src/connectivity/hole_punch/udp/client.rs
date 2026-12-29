@@ -221,11 +221,21 @@ impl PeerAdmission<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
+enum WindowPhase {
+    FirstPass,
+    Primed,
+    Finished(Instant),
+}
+
 enum Priming {
     Standard,
-    SplitFirstBatch,
     KeepAlive,
+    Predicted {
+        progress: tokio::sync::watch::Receiver<WindowPhase>,
+        arrival: Arc<tokio::sync::Notify>,
+        remaining_copies: u8,
+    },
 }
 
 // Keep the UDP session layer as the sole reader on each selected socket.
@@ -246,17 +256,28 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
     let mut pending = FuturesUnordered::new();
     let mut validating = FuturesUnordered::new();
     let mut ready = None;
-    let keep_priming = mode == Priming::KeepAlive;
-    let mut copies = if mode == Priming::SplitFirstBatch {
-        2
-    } else {
-        3
+    let (keep_priming, mut progress, arrival, mut copies) = match mode {
+        Priming::Standard => (false, None, None, 3),
+        Priming::KeepAlive => (true, None, None, 3),
+        Priming::Predicted {
+            progress,
+            arrival,
+            remaining_copies,
+        } => (false, Some(progress), Some(arrival), remaining_copies),
     };
     let interval = Duration::from_millis(if keep_priming { 100 } else { 200 });
     let mut next_send = Instant::now();
     loop {
-        let active = probing();
-        if active && Instant::now() >= next_send {
+        let phase = progress.as_mut().map(|p| *p.borrow_and_update());
+        let priming = matches!(phase, Some(WindowPhase::FirstPass));
+        // The one-second tail starts when the final RPC finishes, not when
+        // the receiver next wakes up. A rejection must not extend this budget.
+        let end = match phase {
+            Some(WindowPhase::Finished(t)) => Some(t + Duration::from_secs(1)),
+            _ => None,
+        };
+        let active = end.map_or_else(&mut probing, |deadline| Instant::now() < deadline);
+        if active && !priming && Instant::now() >= next_send {
             array.send_copies(packet, remote, copies).await?;
             copies = 3;
             next_send = Instant::now() + interval;
@@ -306,6 +327,14 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
         if !active && pending.is_empty() && validating.is_empty() {
             return Ok(SymPunchResult::Pending(None));
         }
+        // Early candidate notifications must not keep restarting the
+        // current probe interval. Other punch methods retain their timers.
+        let wait = if arrival.is_some() {
+            end.map_or(next_send, |deadline| deadline.min(next_send))
+                .saturating_duration_since(Instant::now())
+        } else {
+            interval
+        };
         tokio::select! {
             Some(result) = validating.next(), if !validating.is_empty() => match result {
                 Ok(()) => return Ok(SymPunchResult::Admitted),
@@ -314,7 +343,17 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
             Some(result) = pending.next(), if !pending.is_empty() => {
                 if let Ok(socket) = result { ready = Some(socket); }
             }
-            _ = sleep(interval), if active => {}
+            // Only wake early to check received candidates. No additional
+            // local probes until the previous priming point, even on rejection.
+            changed = async {
+                if let Some(rx)=progress.as_mut() { rx.changed().await.is_ok() } else { false }
+            }, if progress.is_some() && end.is_none() => {
+                if !changed { progress=None; }
+            }
+            _ = async { if let Some(signal) = &arrival { signal.notified().await; } },
+                if active && arrival.is_some()
+                    && pending.len() + validating.len() + usize::from(ready.is_some()) < 2 => {}
+            _ = sleep(wait), if active && !priming => {}
         }
     }
 }
@@ -619,7 +658,7 @@ where
             return Ok(SymPunchResult::Pending(None));
         }
         let tid = rand::random();
-        array.add_interest_tid(tid);
+        let arrival = array.observe_predicted_tid(tid);
         defer! { array.remove_interest_tid(tid); }
         // A lost reply must not use up another uplink's turn or delay local probes.
         let window_timeout = PORT_WINDOW_PRIMING_GRACE / original.max(1) as u32;
@@ -669,16 +708,26 @@ where
         // Moving ranges can advance during the remote RPCs. Allocate each
         // mapping with the first of the three scheduled copies, then retain
         // the other two for the ordinary post-RPC opening.
-        let mode = if windows.len() > original {
+        let remaining_copies = if windows.len() > original {
             array.send_copies(&packet, remote, 1).await?;
-            Priming::SplitFirstBatch
+            2
         } else {
-            Priming::Standard
+            3
         };
-        send_windows(&windows).await;
+        let (ready, progress) = tokio::sync::watch::channel(WindowPhase::FirstPass);
+        let mode = Priming::Predicted {
+            progress,
+            arrival,
+            remaining_copies,
+        };
         let punch_task = AbortOnDropHandle::new(tokio::spawn(async move {
+            send_windows(&windows).await;
+            if ready.send(WindowPhase::Primed).is_err() {
+                return;
+            }
             sleep(Duration::from_millis(200)).await;
             send_windows(&windows).await;
+            let _ = ready.send(WindowPhase::Finished(Instant::now()));
         }));
         self.check_hole_punch_result(
             array,
@@ -3104,5 +3153,172 @@ mod tests {
             result=&mut attempt=>panic!("terminated before recording probe: {}",result.is_ok()),
             result=tokio::time::timeout(Duration::from_millis(1700),observe)=>result.unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn early_candidate_does_not_wait_for_control_reply() {
+        // The first RPC remains pending. The first candidate is rejected;
+        // only the second is authorized to end the attempt.
+        let rt = Arc::new(MockRuntime::new());
+        let mut signaling = RecordingSignaling::new(0);
+        signaling.stalled_ports = vec![12000];
+        let signaling = Arc::new(signaling);
+        let client = UdpSymToConePunchClient::new(
+            rt.clone(),
+            signaling.clone(),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let array = UdpSocketArray::new_with_context(2, rt.clone(), rt.socket_context());
+        array.start().await.unwrap();
+        let sockets = rt
+            .sockets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.upgrade().unwrap())
+            .collect::<Vec<_>>();
+        let sink = Admission {
+            reject: 1,
+            ..Default::default()
+        };
+        let remote: SocketAddr = ([127, 0, 0, 1], 42000).into();
+        let windows = [12000, 13000]
+            .into_iter()
+            .map(|base| PortWindow {
+                ip: Ipv4Addr::LOCALHOST,
+                base,
+                count: 16,
+                incremental: true,
+            })
+            .collect();
+        let run = client.punch_port_windows(
+            PeerAdmission {
+                peer: 2,
+                sink: &sink,
+            },
+            &array,
+            remote,
+            windows,
+            1,
+        );
+        let inject = async {
+            let tid = loop {
+                if let Some(r) = signaling.easy_requests.lock().await.first() {
+                    break r.transaction_id;
+                }
+                tokio::task::yield_now().await;
+            };
+            for (i, s) in sockets.iter().enumerate() {
+                // Keep only one socket available for selection at a time.
+                while sink.attempts.load(Ordering::Relaxed) < i {
+                    tokio::task::yield_now().await;
+                }
+                s.incoming.lock().unwrap().push_back((
+                    new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+                        .into_bytes()
+                        .to_vec(),
+                    remote,
+                ));
+                s.incoming_notify.notify_one();
+            }
+        };
+        let (out, ()) = tokio::time::timeout(Duration::from_millis(800), async {
+            tokio::join!(run, inject)
+        })
+        .await
+        .expect("queued candidate waited for the stalled RPC");
+        assert!(matches!(out.unwrap(), SymPunchResult::Admitted));
+        assert_eq!(sink.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(signaling.easy_requests.lock().await.len(), 1);
+        for socket in &sockets {
+            let data = socket.sent.lock().unwrap();
+            assert_eq!(
+                data.iter()
+                    .filter(|(b, _)| crate::packet::hole_punch_packet_tid(
+                        b,
+                        HOLE_PUNCH_PACKET_BODY_LEN
+                    )
+                    .is_some())
+                    .count(),
+                1
+            );
+        }
+        drop(sockets);
+        drop(array);
+        assert_candidates_released(&rt).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_first_window_drops_its_observer_and_sender() {
+        let rt = Arc::new(MockRuntime::new());
+        let mut signaling = RecordingSignaling::new(0);
+        signaling.stalled_ports = vec![12000];
+        let signaling = Arc::new(signaling);
+        let client = UdpSymToConePunchClient::new(
+            rt.clone(),
+            signaling.clone(),
+            Arc::new(MockStunInfoProvider::default()),
+        );
+        let array = UdpSocketArray::new_with_context(1, rt.clone(), rt.socket_context());
+        array.start().await.unwrap();
+        let sink = Admission::default();
+        let remote: SocketAddr = ([127, 0, 0, 1], 42000).into();
+        let tid = {
+            let windows = [12000, 13000]
+                .into_iter()
+                .map(|base| PortWindow {
+                    ip: Ipv4Addr::LOCALHOST,
+                    base,
+                    count: 16,
+                    incremental: true,
+                })
+                .collect();
+            let run = client.punch_port_windows(
+                PeerAdmission {
+                    peer: 2,
+                    sink: &sink,
+                },
+                &array,
+                remote,
+                windows,
+                2,
+            );
+            tokio::pin!(run);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    tokio::select! {
+                        _=&mut run=>panic!("unexpected completion"),
+                        _=tokio::task::yield_now()=>{}
+                    }
+                    if let Some(r) = signaling.easy_requests.lock().await.first() {
+                        break r.transaction_id;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        let socket = rt.sockets.lock().unwrap()[0].upgrade().unwrap();
+        socket.incoming.lock().unwrap().push_back((
+            new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN)
+                .into_bytes()
+                .to_vec(),
+            remote,
+        ));
+        socket.incoming_notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !socket.incoming.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(array.all_receivers_pending());
+        assert!(array.try_fetch_punched_socket(tid).is_none());
+        assert_eq!(sink.attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(signaling.easy_requests.lock().await.len(), 1);
+        drop(socket);
+        drop(array);
+        assert_candidates_released(&rt).await;
     }
 }
