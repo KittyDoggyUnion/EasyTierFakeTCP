@@ -1,7 +1,7 @@
-//! Decisions for two authorized, isolated TCP peers. Neither peer knows the
+//! Decisions for two cooperating TCP peers. Neither peer knows the
 //! other's classification history. Each may disclose only a signed step.
 //! This module receives no gateway settings, ordinal, seed or future mapping.
-use super::trial::{Evidence, Mode, Sample, side};
+use super::trial::{Evidence, Mode, Sample, usable};
 use std::{net::SocketAddr, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl Decision {
     pub(super) fn alternatives(self, mode: Mode, s: Sample) -> [Option<SocketAddr>; 2] {
         let none = [None, None];
         if !mode.combined()
-            || !s.isolated()
+            || !s.valid()
             || self.target != s.remote
             || self.reason != Evidence::RetryMeasured
         {
@@ -92,7 +92,7 @@ pub(super) fn offer_for(
     bound: u16,
     local: SocketAddr,
 ) -> Option<i32> {
-    side(local)?;
+    usable(local).then_some(())?;
     if bound == 0 {
         return None;
     }
@@ -100,7 +100,7 @@ pub(super) fn offer_for(
     let first = old.map_or(local, |v| v.sample.local);
     if [a, b, c, first]
         .iter()
-        .any(|&v| side(v).is_none() || v.ip() != local.ip())
+        .any(|&v| !usable(v) || v.ip() != local.ip())
     {
         return None;
     }
@@ -110,7 +110,7 @@ pub(super) fn offer_for(
         return None;
     }
     if let Some(prev) = old {
-        if !prev.sample.isolated()
+        if !prev.sample.valid()
             || prev.sample.bound == bound
             || !fresh(mode, prev.age)
             || prev.agreed?.local != step
@@ -142,11 +142,11 @@ pub(super) fn select(
     received: Option<i32>,
 ) -> Option<Decision> {
     use Evidence::*;
-    if !mode.uses_steps() || !sample.isolated() {
+    if !mode.uses_steps() || !sample.valid() {
         return None;
     }
     if let Some(prev) = prior {
-        if !prev.sample.isolated()
+        if !prev.sample.valid()
             || prev.sample.bound == sample.bound
             || prev.sample.local.ip() != sample.local.ip()
             || prev.sample.remote.ip() != sample.remote.ip()

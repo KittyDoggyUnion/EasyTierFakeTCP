@@ -1094,6 +1094,10 @@ fn legacy_cores_receive_no_direct_rules_but_saved_config_survives() {
 }
 
 fn config_for_core(mut config: NetworkConfig, heartbeat: &HeartbeatRequest) -> NetworkConfig {
+    if heartbeat.support_enhanced_tcp_patch != Some(true) {
+        config.enable_enhanced_tcp_punch = None;
+        config.enable_enhanced_faketcp_punch = None;
+    }
     if heartbeat.support_direct_rules_patch != Some(true) {
         // Keep intent in storage. Older runtimes must not restart for this.
         config.direct_rules = None;

@@ -83,6 +83,8 @@ pub(crate) fn set_network_flags(result: &mut NetworkConfig, flags: FlagsPatch) {
     result.disable_faketcp_hole_punching = flags.disable_faketcp_hole_punching;
     result.disable_udp_hole_punching = flags.disable_udp_hole_punching;
     result.enable_enhanced_udp_punch = flags.enable_enhanced_udp_punch;
+    result.enable_enhanced_tcp_punch = flags.enable_enhanced_tcp_punch;
+    result.enable_enhanced_faketcp_punch = flags.enable_enhanced_faketcp_punch;
     result.disable_upnp = flags.disable_upnp;
     result.disable_relay_data = flags.disable_relay_data;
     result.prefer_peer_relay = flags.prefer_peer_relay;
@@ -198,7 +200,10 @@ pub(crate) fn merge_network_config_toml(
     // The keys a config form owns are the flags it offers a control for, which
     // the schema declares with `(easytier.flag)`.
     for key in Flags::form() {
-        if *key == "enable_enhanced_udp_punch" && config.enable_enhanced_udp_punch.is_none() {
+        if (*key == "enable_enhanced_udp_punch" && config.enable_enhanced_udp_punch.is_none())
+            || (*key == "enable_enhanced_tcp_punch" && config.enable_enhanced_tcp_punch.is_none())
+            || (*key == "enable_enhanced_faketcp_punch" && config.enable_enhanced_faketcp_punch.is_none())
+        {
             continue;
         }
         if let Some(value) = generated_flags.get(*key) {
@@ -588,6 +593,8 @@ impl NetworkConfigExt for NetworkConfig {
             disable_faketcp_hole_punching: self.disable_faketcp_hole_punching,
             disable_udp_hole_punching: self.disable_udp_hole_punching,
             enable_enhanced_udp_punch: self.enable_enhanced_udp_punch,
+            enable_enhanced_tcp_punch: self.enable_enhanced_tcp_punch,
+            enable_enhanced_faketcp_punch: self.enable_enhanced_faketcp_punch,
             disable_upnp: self.disable_upnp,
             disable_relay_data: self.disable_relay_data,
             prefer_peer_relay: self.prefer_peer_relay,

@@ -32,6 +32,7 @@ message HeartbeatRequest {
   // GetConfig returns saved port-forward comments; older peers omit this bit.
   bool support_port_forward_comments = 14;
   optional bool support_direct_rules_patch = 15;
+  optional bool support_enhanced_tcp_patch = 16;
 }
 
 message HeartbeatResponse {

@@ -119,6 +119,8 @@ message NetworkConfig {
   optional bool disable_faketcp_hole_punching = 81;
   common.DirectRules direct_rules = 82;
   optional bool enable_enhanced_udp_punch = 83;
+  optional bool enable_enhanced_tcp_punch = 84;
+  optional bool enable_enhanced_faketcp_punch = 85;
 }
 
 message ManagedCredentialConfig {
@@ -189,6 +191,8 @@ message NetworkInstanceRunningInfo {
   uint64 sampled_at_ms = 11;
   common.DirectRules applied_direct_rules = 12;
   optional bool enhanced_udp_punch_enabled = 13;
+  optional bool enhanced_tcp_punch_enabled = 14;
+  optional bool enhanced_faketcp_punch_enabled = 15;
 }
 
 message NetworkInstanceRunningInfoMap {

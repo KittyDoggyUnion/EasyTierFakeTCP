@@ -20,6 +20,8 @@ message Flags {
   bool relay_all_peer_rpc = 12 [(easytier.flag) = { default: "false" }];
   bool disable_udp_hole_punching = 13 [(easytier.flag) = { default: "false" }];
   bool enable_enhanced_udp_punch = 49 [(easytier.flag) = { default: "true" }];
+  bool enable_enhanced_tcp_punch = 50 [(easytier.flag) = { default: "true" }];
+  bool enable_enhanced_faketcp_punch = 51 [(easytier.flag) = { default: "true" }];
   // string ipv6_listener = 14; [deprecated = true]; use -l udp://[::]:12345
   // instead
   bool multi_thread = 15 [(easytier.flag) = { default: "true" }];
@@ -314,6 +316,9 @@ message PeerFeatureFlag {
   bool persistent_direct_identity = 17;
   // KDU paired UDP. An absent or unknown version never expands eligibility.
   optional uint32 kdu_paired_udp_version = 5001;
+  // Absent means no support. Each transport is negotiated independently.
+  optional bool kdu_tcp_punch_v1 = 5002;
+  optional bool kdu_faketcp_punch_v1 = 5003;
 }
 
 enum SocketType {

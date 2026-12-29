@@ -178,6 +178,8 @@ pub struct MemberInfo {
     pub runtime_virtual_ipv4: Option<String>,
     pub direct_rules_applied: Option<bool>,
     pub enhanced_udp_punch_enabled: Option<bool>,
+    pub enhanced_tcp_punch_enabled: Option<bool>,
+    pub enhanced_faketcp_punch_enabled: Option<bool>,
     pub version: Option<String>,
     pub error_msg: Option<String>,
     pub has_override: bool,
@@ -970,6 +972,8 @@ impl CentralNetworkService {
         let mut runtime_virtual_ipv4 = None;
         let mut direct_rules_applied = None;
         let mut enhanced_udp_punch_enabled = None;
+        let mut enhanced_tcp_punch_enabled = None;
+        let mut enhanced_faketcp_punch_enabled = None;
         let mut error_msg = None;
         if online {
             match self
@@ -990,6 +994,8 @@ impl CentralNetworkService {
                             && snapshot.sampled_at_ms != 0
                         {
                             enhanced_udp_punch_enabled = snapshot.enhanced_udp_punch_enabled;
+                            enhanced_tcp_punch_enabled = snapshot.enhanced_tcp_punch_enabled;
+                            enhanced_faketcp_punch_enabled = snapshot.enhanced_faketcp_punch_enabled;
                             direct_rules_applied = Some(
                                 snapshot.applied_direct_rules.as_ref()
                                     == member
@@ -1031,6 +1037,8 @@ impl CentralNetworkService {
             runtime_virtual_ipv4,
             direct_rules_applied,
             enhanced_udp_punch_enabled,
+            enhanced_tcp_punch_enabled,
+            enhanced_faketcp_punch_enabled,
             version: device.map(|device| device.easytier_version.clone()),
             error_msg,
             has_override: member.config_override.is_some(),
@@ -1332,6 +1340,12 @@ fn update_member_overrides(
     let previous = intent.members[index].config_override.as_ref();
     if config.enable_enhanced_udp_punch.is_none() {
         config.enable_enhanced_udp_punch = previous.and_then(|cfg| cfg.enable_enhanced_udp_punch);
+    }
+    if config.enable_enhanced_tcp_punch.is_none() {
+        config.enable_enhanced_tcp_punch = previous.and_then(|cfg| cfg.enable_enhanced_tcp_punch);
+    }
+    if config.enable_enhanced_faketcp_punch.is_none() {
+        config.enable_enhanced_faketcp_punch = previous.and_then(|cfg| cfg.enable_enhanced_faketcp_punch);
     }
     if let Some(mut requested) = config.direct_rules.take() {
         requested.member_id = Some(me.to_string());

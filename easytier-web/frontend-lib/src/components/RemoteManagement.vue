@@ -164,6 +164,8 @@ watch(networkIsDisabled, async (newVal, oldVal) => {
 const editTargets = ref<NetworkTypes.DirectTarget[]>([])
 const editP2pSupported = ref<boolean>()
 const editEnhancedUdp = ref<boolean>()
+const editEnhancedTcp = ref<boolean>()
+const editEnhancedFaketcp = ref<boolean>()
 let editRequest = 0
 const loadCurrentNetworkConfig = async () => {
     const request = ++editRequest
@@ -172,6 +174,8 @@ const loadCurrentNetworkConfig = async () => {
     currentNetworkConfig.value = undefined
     editTargets.value = []
     editEnhancedUdp.value = undefined
+    editEnhancedTcp.value = undefined
+    editEnhancedFaketcp.value = undefined
     editP2pSupported.value = undefined
     if (!selected) return false
 
@@ -184,6 +188,8 @@ const loadCurrentNetworkConfig = async () => {
         return false
     editTargets.value = NetworkTypes.standaloneTargets(selected, detail?.routes)
     editEnhancedUdp.value = detail?.enhanced_udp_punch_enabled
+    editEnhancedTcp.value = detail?.enhanced_tcp_punch_enabled
+    editEnhancedFaketcp.value = detail?.enhanced_faketcp_punch_enabled
     editP2pSupported.value = detail?.running ? detail.sampled_at_ms != null && String(detail.sampled_at_ms) !== '0' : undefined
     currentNetworkConfig.value = form
     return true
@@ -280,6 +286,8 @@ const newNetwork = async () => {
     editTargets.value = []
     editP2pSupported.value = undefined
     editEnhancedUdp.value = undefined
+    editEnhancedTcp.value = undefined
+    editEnhancedFaketcp.value = undefined
     currentNetworkConfig.value = newNetworkConfig;
     await loadNetworkInstanceIds();
 }
@@ -644,7 +652,7 @@ onUnmounted(() => {
                 <Divider />
 
                 <Config v-if="currentNetworkConfig" :key="selectedInstanceId?.uuid" :derp-map-api="api" :cur-network="currentNetworkConfig"
-                    :direct-targets="editTargets" :enhanced-udp-applied="editEnhancedUdp" :p2p-supported="currentNetworkControl.editable.value && (editP2pSupported ?? true)" :config-invalid="!currentNetworkConfig"
+                    :direct-targets="editTargets" :enhanced-udp-applied="editEnhancedUdp" :enhanced-tcp-applied="editEnhancedTcp" :enhanced-faketcp-applied="editEnhancedFaketcp" :p2p-supported="currentNetworkControl.editable.value && (editP2pSupported ?? true)" :config-invalid="!currentNetworkConfig"
                     @run-network="saveAndRunNewNetwork"></Config>
             </div>
 

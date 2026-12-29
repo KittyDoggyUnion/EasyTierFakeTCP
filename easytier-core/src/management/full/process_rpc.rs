@@ -77,6 +77,28 @@ fn preserve_omitted_connectivity(current: &TomlConfig, candidate: &TomlConfig) {
             ..Default::default()
         });
     }
+    if candidate
+        .get_flags_patch()
+        .enable_enhanced_tcp_punch
+        .is_none()
+        && let Some(value) = current.get_flags_patch().enable_enhanced_tcp_punch
+    {
+        candidate.patch_flags(crate::proto::common::FlagsPatch {
+            enable_enhanced_tcp_punch: Some(value),
+            ..Default::default()
+        });
+    }
+    if candidate
+        .get_flags_patch()
+        .enable_enhanced_faketcp_punch
+        .is_none()
+        && let Some(value) = current.get_flags_patch().enable_enhanced_faketcp_punch
+    {
+        candidate.patch_flags(crate::proto::common::FlagsPatch {
+            enable_enhanced_faketcp_punch: Some(value),
+            ..Default::default()
+        });
+    }
 }
 
 // The GUI and direct Web editor use Run for a complete form. Recognize
@@ -97,6 +119,16 @@ fn connection_patch(
     let after = new.enable_enhanced_udp_punch.take().unwrap_or(true);
     if before != after {
         patch.enable_enhanced_udp_punch = Some(after);
+    }
+    let before = old.enable_enhanced_tcp_punch.take().unwrap_or(true);
+    let after = new.enable_enhanced_tcp_punch.take().unwrap_or(true);
+    if before != after {
+        patch.enable_enhanced_tcp_punch = Some(after);
+    }
+    let before = old.enable_enhanced_faketcp_punch.take().unwrap_or(true);
+    let after = new.enable_enhanced_faketcp_punch.take().unwrap_or(true);
+    if before != after {
+        patch.enable_enhanced_faketcp_punch = Some(after);
     }
     let before = old.direct_rules.take().unwrap_or_default();
     let after = new.direct_rules.take().unwrap_or_default();
@@ -410,7 +442,8 @@ where
         {
             let expected = config.get_direct_rules().unwrap_or_default();
             super::apply_config_patch(&instance, patch, Some(self)).await?;
-            let (rules, enhanced) = instance.active_p2p_config();
+            let (rules, enhanced, tcp, fake) = instance.active_p2p_config();
+            anyhow::ensure!(tcp == config.get_flags().enable_enhanced_tcp_punch && fake == config.get_flags().enable_enhanced_faketcp_punch, "enhanced TCP settings not confirmed");
             anyhow::ensure!(
                 enhanced == config.get_flags().enable_enhanced_udp_punch,
                 "enhanced UDP setting was not confirmed by the running instance"

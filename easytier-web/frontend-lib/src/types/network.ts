@@ -467,6 +467,8 @@ export interface NetworkInstanceRunningInfo {
   sampled_at_ms?: number | string
   applied_direct_rules?: NetworkConfig['direct_rules']
   enhanced_udp_punch_enabled?: boolean
+  enhanced_tcp_punch_enabled?: boolean
+  enhanced_faketcp_punch_enabled?: boolean
   running: boolean
   error_msg?: string
 }

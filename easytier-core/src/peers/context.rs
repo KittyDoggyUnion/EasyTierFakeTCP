@@ -942,6 +942,9 @@ impl PeerContext for CorePeerContext {
         flags.avoid_relay_data =
             flags.disable_relay_data || self.avoid_relay_data_preference.load(Ordering::Acquire);
         flags.ipv6_public_addr_provider |= self.public_ipv6_state.public_ipv6_provider_enabled();
+        crate::connectivity::hole_punch::tcp::enhanced::advertise(
+            &mut flags, &snapshot.flags, self.foreign_parent.is_none(),
+        );
         flags.kdu_paired_udp_version = if self.foreign_parent.is_none()
             && !flags.is_public_server
             && flags.overlay_owner_peer_id.is_none()

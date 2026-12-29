@@ -809,6 +809,38 @@ test('logger levels decode protobuf responses, persist selections and translate 
     assert.deepEqual(await page.getByRole('option').allTextContents(), ['禁用', '错误', '警告', '信息', '调试', '跟踪']);
 });
 
+test('E1 and E2 default on independently and preserve omitted settings', async t => {
+    const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.networks[0].network_id = id(100);
+        state.members[0].enhanced_tcp_punch_enabled = true;
+        state.memberConfig = { disable_faketcp_hole_punching: true };
+    });
+    const editor = async () => {
+        await page.getByRole('row').filter({ hasText: 'Amsterdam gateway' }).getByRole('button', { name: 'Edit Member' }).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByRole('tab', { name: 'Advanced Config' }).click();
+        await dialog.getByRole('button', { name: 'Advanced Settings', exact: true }).click();
+        return dialog;
+    };
+    const dialog = await editor();
+    for (const field of ['enable_enhanced_tcp_punch','enable_enhanced_faketcp_punch']) {
+        await dialog.locator('#'+field).waitFor();
+        assert.equal(await dialog.locator('#'+field).isChecked(), true);
+    }
+    assert.ok(await dialog.getByText('This node disables the required hole punching.').isVisible());
+    await dialog.locator('label[for="enable_enhanced_tcp_punch"]').click();
+    await dialog.getByRole('button', {name:'Save',exact:true}).click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(state.memberConfig.enable_enhanced_tcp_punch,false);
+    assert.equal('enable_enhanced_faketcp_punch' in state.memberConfig,false);
+    await editor();
+    assert.equal(await dialog.locator('#enable_enhanced_tcp_punch').isChecked(),false);
+    await dialog.locator('label[for="enable_enhanced_faketcp_punch"]').click();
+    await dialog.getByRole('button',{name:'Save',exact:true}).click();
+    await dialog.waitFor({state:'detached'});
+    assert.equal(state.memberConfig.enable_enhanced_faketcp_punch,false);
+});
+
 test('enhanced UDP defaults on, preserves explicit off, and respects disabled punching', async t => {
     const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
         state.networks[0].network_id = id(100);

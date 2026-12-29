@@ -565,7 +565,9 @@ async fn connect_socket_with_cache(
             "FakeTCP stack closed while allocating socket".into(),
         ))?;
 
+    easytier_core::connectivity::hole_punch::record_driver_progress(false);
     let os_stream = os_socket.connect(remote_addr).await?;
+    easytier_core::connectivity::hole_punch::record_driver_progress(true);
 
     tracing::info!(?remote_addr, "FakeTCP socket connecting");
 

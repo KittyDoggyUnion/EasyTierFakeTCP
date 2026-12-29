@@ -1,4 +1,4 @@
-//! Test-only redundancy for an explicitly paired E2 round. A complete tunnel
+//! First-frame protection for a negotiated E2 round. A complete tunnel
 //! frame goes through the normal writer twice. No session operation is repeated.
 use std::sync::{
     Arc,
@@ -115,7 +115,7 @@ impl FirstWriter {
             }
             if cancel_copy(self.admission, *signal.borrow()) {
                 self.pending = None;
-                tracing::info!("CDE_E stage=first_cancel admission={:?}", self.admission);
+                tracing::debug!("enhanced_tcp stage=first_cancel admission={:?}", self.admission);
                 return Poll::Ready(Ok(()));
             }
         }
@@ -125,8 +125,8 @@ impl FirstWriter {
         ready?;
         let len = frame.tunnel_payload().len() + TCP_TUNNEL_HEADER_SIZE;
         self.inner.as_mut().start_send(frame)?;
-        tracing::info!(
-            "CDE_E stage=first_copy protocol=faketcp admission={:?} bytes={} spaced={}",
+        tracing::debug!(
+            "enhanced_tcp stage=first_copy protocol=faketcp admission={:?} bytes={} spaced={}",
             self.admission,
             len,
             self.allowance.identity.is_some()
@@ -173,7 +173,7 @@ pub(crate) fn protect(
     if info.as_ref().and_then(|i| tunnel_protocol(&i.tunnel_type)) != Some("faketcp") {
         return tunnel;
     }
-    tracing::info!("CDE_E stage=first_guard protocol=faketcp admission={admission:?}");
+    tracing::debug!("enhanced_tcp stage=first_guard protocol=faketcp admission={admission:?}");
     let (reader, writer) = tunnel.split();
     let remote = match admission {
         TcpHolePunchAdmission::Client => TcpHolePunchAdmission::Server,
@@ -203,8 +203,8 @@ pub(crate) fn protect(
             if std::mem::take(&mut first_read) {
                 original = Some(frame.into());
             } else if original.as_deref() == Some(frame) {
-                tracing::info!(
-                    "CDE_E stage=first_suppress protocol=faketcp admission={admission:?} bytes={}",
+                tracing::debug!(
+                    "enhanced_tcp stage=first_suppress protocol=faketcp admission={admission:?} bytes={}",
                     frame.len() + TCP_TUNNEL_HEADER_SIZE
                 );
                 original = None;

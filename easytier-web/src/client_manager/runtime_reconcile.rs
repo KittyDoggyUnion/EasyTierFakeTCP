@@ -74,6 +74,8 @@ fn hot_patch_base(config: &NetworkConfig) -> anyhow::Result<NetworkConfig> {
     config.prefer_peer_relay = None;
     config.direct_rules = None;
     config.enable_enhanced_udp_punch = None;
+    config.enable_enhanced_tcp_punch = None;
+    config.enable_enhanced_faketcp_punch = None;
     // VPN portal clients are diffed separately; the listener identity
     // (address and private key) decides between patch and recreate.
     config.vpn_portal_config = None;
@@ -362,6 +364,16 @@ fn web_source_runtime_patch(
         != desired.enable_enhanced_udp_punch.unwrap_or(true)
     {
         patch.enable_enhanced_udp_punch = Some(desired.enable_enhanced_udp_punch.unwrap_or(true));
+    }
+    if current.enable_enhanced_tcp_punch.unwrap_or(true)
+        != desired.enable_enhanced_tcp_punch.unwrap_or(true)
+    {
+        patch.enable_enhanced_tcp_punch = Some(desired.enable_enhanced_tcp_punch.unwrap_or(true));
+    }
+    if current.enable_enhanced_faketcp_punch.unwrap_or(true)
+        != desired.enable_enhanced_faketcp_punch.unwrap_or(true)
+    {
+        patch.enable_enhanced_faketcp_punch = Some(desired.enable_enhanced_faketcp_punch.unwrap_or(true));
     }
     if current.direct_rules.as_ref().cloned().unwrap_or_default()
         != desired.direct_rules.as_ref().cloned().unwrap_or_default()
@@ -661,6 +673,16 @@ pub(super) fn prepare_web_source_runtime_reconcile_from_current(
             && run_config.enable_enhanced_udp_punch.is_none()
         {
             run_config.enable_enhanced_udp_punch = Some(true);
+        }
+        if current_config.enable_enhanced_tcp_punch == Some(false)
+            && run_config.enable_enhanced_tcp_punch.is_none()
+        {
+            run_config.enable_enhanced_tcp_punch = Some(true);
+        }
+        if current_config.enable_enhanced_faketcp_punch == Some(false)
+            && run_config.enable_enhanced_faketcp_punch.is_none()
+        {
+            run_config.enable_enhanced_faketcp_punch = Some(true);
         }
         if run_config.hostname.is_none() {
             run_config.hostname = current_config.hostname.clone();

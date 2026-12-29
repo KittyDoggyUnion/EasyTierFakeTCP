@@ -1395,7 +1395,12 @@ impl PeerManagerCore {
         self.context
             .pair_policies
             .configure(published.peer.direct_rules.as_ref());
-        if current.peer.flags.enable_enhanced_udp_punch
+        let tcp_changed = current.peer.flags.enable_enhanced_tcp_punch != published.peer.flags.enable_enhanced_tcp_punch
+            || current.peer.flags.enable_enhanced_faketcp_punch != published.peer.flags.enable_enhanced_faketcp_punch
+            || current.peer.flags.disable_tcp_hole_punching != published.peer.flags.disable_tcp_hole_punching
+            || current.peer.flags.disable_faketcp_hole_punching != published.peer.flags.disable_faketcp_hole_punching
+            || current.peer.flags.disable_p2p != published.peer.flags.disable_p2p;
+        if tcp_changed || current.peer.flags.enable_enhanced_udp_punch
             != published.peer.flags.enable_enhanced_udp_punch
             || current.peer.flags.disable_udp_hole_punching
                 != published.peer.flags.disable_udp_hole_punching
@@ -1404,7 +1409,7 @@ impl PeerManagerCore {
         {
             self.context.pair_policies.notify();
         }
-        if current.peer.direct_rules != published.peer.direct_rules {
+        if tcp_changed || current.peer.direct_rules != published.peer.direct_rules {
             self.p2p_demand_notify().notify();
         }
         self.context
@@ -1542,6 +1547,10 @@ impl PeerManagerCore {
             need_p2p: flags.need_p2p,
             disable_faketcp_hole_punching: flags.disable_faketcp_hole_punching,
         }
+    }
+
+    pub(crate) fn tcp_punch_features(&self) -> crate::proto::common::PeerFeatureFlag {
+        self.context.feature_flags()
     }
 
     pub fn tcp_hole_punching_disabled(&self) -> bool {
@@ -2099,12 +2108,11 @@ impl PeerConnectionAdmission {
         let local_identity = self.context.network_identity();
         let is_local_network =
             peer.get_network_identity().network_name == local_identity.network_name;
-        #[cfg(test)] // CDE-LAB
         if origin == PeerConnectionOrigin::TcpHolePunch
-            && !crate::connectivity::hole_punch::tcp::lab::matches_peer(peer_id, is_local_network)
+            && !crate::connectivity::hole_punch::tcp::enhanced::matches_peer(peer_id, is_local_network)
         {
             return Err(Error::SecretKeyError(
-                "TCP trial peer did not match the requested peer".into(),
+                "TCP candidate peer did not match the requested peer".into(),
             ));
         }
         if origin == PeerConnectionOrigin::UdpHolePunch
@@ -2209,12 +2217,11 @@ impl PeerConnectionAdmission {
             ));
         }
         let peer_id = conn.get_peer_id();
-        #[cfg(test)] // CDE-LAB
         if origin == PeerConnectionOrigin::TcpHolePunch
-            && !crate::connectivity::hole_punch::tcp::lab::matches_peer(peer_id, is_local_network)
+            && !crate::connectivity::hole_punch::tcp::enhanced::matches_peer(peer_id, is_local_network)
         {
             return Err(Error::SecretKeyError(
-                "TCP trial peer did not match the requested peer".into(),
+                "TCP candidate peer did not match the requested peer".into(),
             ));
         }
         let conn_id = conn.get_conn_id();

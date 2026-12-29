@@ -60,7 +60,21 @@ pub(super) fn side(addr: SocketAddr) -> Option<u8> {
     None
 }
 
+// A scoped peer RPC may only extend a usable IPv4 mapping, never an
+// internal service or a privileged port. Keep test-only models isolated.
+pub(super) fn usable(addr: SocketAddr) -> bool {
+    let SocketAddr::V4(a) = addr else { return false };
+    let ip=a.ip();
+    let [x,y,_,_]=ip.octets();
+    a.port()>=1024 && x!=0 && x<224 && !ip.is_private() && !ip.is_loopback() && !ip.is_link_local()
+        && !(x==100 && (64..128).contains(&y))
+}
+
 impl Sample {
+    pub(super) fn valid(self) -> bool {
+        self.bound!=0 && usable(self.local) && usable(self.remote) && self.local!=self.remote
+    }
+
     pub(super) fn isolated(self) -> bool {
         self.bound != 0
             && matches!((side(self.local), side(self.remote)), (Some(a), Some(b)) if a != b)

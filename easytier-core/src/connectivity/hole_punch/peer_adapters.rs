@@ -164,6 +164,10 @@ impl HolePunchTunnelSink for PeerManagerCore {
 
 #[async_trait]
 impl TcpHolePunchPeerSource for PeerManagerCore {
+    fn enhanced_tcp_allowed(&self, transport: super::tcp::TcpPunchTransport) -> bool {
+        super::tcp::enhanced::supports(&self.tcp_punch_features(), transport)
+    }
+
     fn local_peer_id(&self) -> PeerId {
         PeerManagerCore::my_peer_id(self)
     }

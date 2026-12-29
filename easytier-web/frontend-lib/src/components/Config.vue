@@ -29,6 +29,8 @@ const props = withDefaults(defineProps<{
   managedTarget?: DirectTarget
   p2pSupported?: boolean
   enhancedUdpApplied?: boolean | null
+  enhancedTcpApplied?: boolean | null
+  enhancedFaketcpApplied?: boolean | null
   actionLabel?: string
   configInvalid?: boolean
   hostname?: string
@@ -38,7 +40,7 @@ const props = withDefaults(defineProps<{
   hideSecureMode?: boolean
   /// Central members save their clients through the configuration owner.
   editVpnPortalClients?: boolean
-}>(), { p2pSupported: undefined, enhancedUdpApplied: undefined })
+}>(), { p2pSupported: undefined, enhancedUdpApplied: undefined, enhancedTcpApplied: undefined, enhancedFaketcpApplied: undefined })
 
 defineEmits(['runNetwork'])
 
@@ -154,6 +156,18 @@ function flagChecked(field: keyof NetworkConfig): boolean {
 /** A checkbox states a flag; leaving it alone leaves the config silent. */
 function setFlag(field: keyof NetworkConfig, value: boolean) {
   Object.assign(curNetwork.value, { [field]: value })
+}
+
+function tcpStatus(field: keyof NetworkConfig) {
+  const fake = field === 'enable_enhanced_faketcp_punch'
+  if (!fake && field !== 'enable_enhanced_tcp_punch') return ''
+  const c = curNetwork.value
+  if (c.disable_p2p || c.disable_sym_hole_punching ||
+      (fake ? c.disable_faketcp_hole_punching : c.disable_tcp_hole_punching))
+    return t('tcp_punch_blocked')
+  const applied = fake ? props.enhancedFaketcpApplied : props.enhancedTcpApplied
+  if (applied == null) return t('tcp_punch_unknown')
+  return applied === flagChecked(field) ? t('tcp_punch_applied') : t('pair.unsaved')
 }
 
 const portForwardProtocolOptions = ref(["tcp", "udp"]);
@@ -387,7 +401,7 @@ function removeVpnPortalClient(index: number) {
                   <div class="flex flex-row flex-wrap">
 
                     <div v-for="flag in bool_flags" :key="flag.field"
-                      class="basis-[20rem] flex items-center" :class="{ 'flex-wrap': flag.field === 'enable_enhanced_udp_punch' }">
+                      class="basis-[20rem] flex items-center" :class="{ 'flex-wrap': flag.field === 'enable_enhanced_udp_punch' || !!tcpStatus(flag.field) }">
                       <Checkbox :model-value="flagChecked(flag.field)" :input-id="flag.field" :binary="true"
                         :disabled="flag.field === 'enable_enhanced_udp_punch' && p2pSupported === false"
                         @update:model-value="setFlag(flag.field, $event)" />
@@ -398,6 +412,9 @@ function removeVpnPortalClient(index: number) {
                           ? t('enhanced_udp_inactive')
                           : enhancedUdpApplied === flagChecked(flag.field) ? t('enhanced_udp_applied')
                           : enhancedUdpApplied == null ? t('enhanced_udp_unknown') : t('pair.unsaved') }}
+                      </small>
+                      <small v-else-if="tcpStatus(flag.field)" class="basis-full ml-7 text-xs opacity-80 mt-1 mb-2">
+                        {{ tcpStatus(flag.field) }}
                       </small>
                     </div>
 

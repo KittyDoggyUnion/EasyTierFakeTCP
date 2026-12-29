@@ -60,12 +60,14 @@ where
         .map(|config| config.get_flags().dev_name)
         .unwrap_or_default();
 
-    let (applied_direct_rules, enhanced) = instance.active_p2p_config();
+    let (applied_direct_rules, enhanced, tcp, fake) = instance.active_p2p_config();
     Ok(NetworkInstanceRunningInfo {
         punch_diagnostics: instance.punch_diagnostics(&ids).await,
         sampled_at_ms: crate::connectivity::hole_punch::diagnostics::sampled_at_ms(),
         applied_direct_rules,
         enhanced_udp_punch_enabled: Some(enhanced),
+        enhanced_tcp_punch_enabled: Some(tcp),
+        enhanced_faketcp_punch_enabled: Some(fake),
         dev_name,
         my_node_info: Some(MyNodeInfo {
             virtual_ipv4: node.ipv4_addr.map(Into::into),

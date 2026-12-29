@@ -1,4 +1,4 @@
-//! Paired, isolated tests only. Race raw sockets, never two peer admissions.
+//! Race raw sockets, never two peer admissions.
 //! A branch is a borrowed future. Leaving the scope drops every unfinished
 //! connect before the single winning socket can reach the handshake.
 use super::*;
@@ -8,9 +8,6 @@ use std::{future::Future, sync::atomic::AtomicU8};
 const STAGGER: Duration = Duration::from_millis(240);
 const DIAL: Duration = Duration::from_secs(3);
 
-pub(crate) fn enabled(r: &mut Round) -> bool {
-    r.mode.combined()
-}
 
 type Outcome<T> = anyhow::Result<Option<(usize, T)>>;
 
@@ -94,8 +91,8 @@ struct Scope<'a> {
 
 impl Drop for Scope<'_> {
     fn drop(&mut self) {
-        tracing::info!(
-            "CDE_E stage=lane_end protocol={} role={} round={} slot={} target={} outcome={} progress={}",
+        tracing::debug!(
+            "enhanced_tcp stage=lane_end protocol={} role={} round={} slot={} target={} outcome={} progress={}",
             self.r.session.protocol.name(),
             self.r.role.name(),
             self.r.number,
@@ -120,10 +117,10 @@ async fn one<H: TcpHolePunchHost>(
     let (sample, start) = r.current.context("missing local binding")?;
     anyhow::ensure!(
         r.session.peers.paired(r.peer, protocol, r.role).await?
-            && sample.isolated()
+            && sample.valid()
             && target.ip() == sample.remote.ip()
             && target.port() >= 1024,
-        "paired laboratory endpoint changed"
+        "paired TCP endpoint changed"
     );
     let info = stun.get_stun_info();
     let age = start.elapsed();
@@ -142,8 +139,8 @@ async fn one<H: TcpHolePunchHost>(
         progress: &progress,
         outcome: "cancelled",
     };
-    tracing::info!(
-        "CDE_E stage=lane_begin protocol={} role={} round={} slot={} bound={} target={} age_ms={}",
+    tracing::debug!(
+        "enhanced_tcp stage=lane_begin protocol={} role={} round={} slot={} bound={} target={} age_ms={}",
         protocol.name(),
         r.role.name(),
         r.number,
@@ -178,14 +175,14 @@ async fn one<H: TcpHolePunchHost>(
             scope.outcome = "driver_timeout";
             r.contacted.store(true, Ordering::Relaxed);
             let progress = progress.load(Ordering::Relaxed);
-            tracing::info!(progress, "CDE_E driver_timeout");
+            tracing::debug!(progress, "enhanced_tcp driver_timeout");
             anyhow::bail!("no capture or OS contact without session")
         }
         Ok(Err(error)) => {
             scope.outcome = "socket_error";
             r.contacted.store(true, Ordering::Relaxed);
-            tracing::info!(
-                "CDE_E stage=socket_error protocol={} role={} peer={} round={} dial={} kind={:?}",
+            tracing::debug!(
+                "enhanced_tcp stage=socket_error protocol={} role={} peer={} round={} dial={} kind={:?}",
                 protocol.name(),
                 r.role.name(),
                 r.peer,
@@ -250,8 +247,8 @@ async fn conduct<H: TcpHolePunchHost>(
         anyhow::bail!("all planned targets silent");
     };
     let chosen = aims[slot].context("unplanned winner")?;
-    tracing::info!(
-        "CDE_E stage=winner protocol={} role={} round={} slot={} target={}",
+    tracing::debug!(
+        "enhanced_tcp stage=winner protocol={} role={} round={} slot={} target={}",
         protocol.name(),
         r.role.name(),
         r.number,
@@ -259,6 +256,7 @@ async fn conduct<H: TcpHolePunchHost>(
         chosen
     );
     r.check_socket(&socket, "connect", Some(chosen))?;
+    anyhow::ensure!(r.session.peers.paired(r.peer, protocol, r.role).await?, "TCP eligibility changed before admission");
     let side = if r.role == Role::Initiator {
         TcpHolePunchAdmission::Server
     } else {
@@ -289,7 +287,7 @@ pub(crate) async fn run<H: TcpHolePunchHost>(
     let retry = r.number == 1 && result.is_err() && r.empty_timeout();
     let admitted = result.is_ok();
     if let Err(error) = result {
-        tracing::debug!(?error, "CDE_E combined attempt ended");
+        tracing::debug!(?error, "enhanced_tcp combined attempt ended");
     }
     r.complete(admitted);
     if admitted {

@@ -536,6 +536,7 @@ impl NetworkApi {
                     support_dns_config_patch: None,
                     support_port_forward_comments: false,
                     support_direct_rules_patch: None,
+                    support_enhanced_tcp_patch: None,
                 }),
             };
             machines.push(ListMachineItem {

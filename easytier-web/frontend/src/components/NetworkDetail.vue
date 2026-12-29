@@ -418,6 +418,7 @@ const pairModes = (config: NetworkTypes.NetworkConfig) =>
     new Map((config.direct_rules?.rules ?? []).map(rule => [rule.target, rule.mode]));
 const configBaseline = ref({
     network_name: '', network_secret: '', pairs: new Map<string, string>(), enhanced: undefined as boolean | undefined,
+    tcp: undefined as boolean | undefined, fake: undefined as boolean | undefined,
 });
 let configRequest = 0;
 
@@ -438,6 +439,8 @@ const loadMemberConfigForm = async (member: CentralNetworkMember) => {
             network_secret: String(configForm.value.network_secret ?? ''),
             pairs: pairModes(configForm.value),
             enhanced: configForm.value.enable_enhanced_udp_punch,
+            tcp: configForm.value.enable_enhanced_tcp_punch,
+            fake: configForm.value.enable_enhanced_faketcp_punch,
         };
         configLoaded.value = true;
     } catch (e: any) {
@@ -462,6 +465,8 @@ const saveMemberConfig = async () => {
         const after = pairModes(form);
         const edited = [...new Set([...before.keys(), ...after.keys()])].filter(id => before.get(id) !== after.get(id));
         if (!edited.length) delete payload.direct_rules;
+        if (form.enable_enhanced_tcp_punch === configBaseline.value.tcp) delete payload.enable_enhanced_tcp_punch;
+        if (form.enable_enhanced_faketcp_punch === configBaseline.value.fake) delete payload.enable_enhanced_faketcp_punch;
         if (form.enable_enhanced_udp_punch === configBaseline.value.enhanced) delete payload.enable_enhanced_udp_punch;
         await api?.set_member_config(networkId.value, configMember.value.device_id, payload, edited.length ? edited : undefined);
         editMemberVisible.value = false;
@@ -1370,6 +1375,8 @@ const switchTab = async (tab: string) => {
                         <div v-if="!configLoaded" class="flex justify-center py-6"><ProgressSpinner /></div>
                         <Config v-else v-model:cur-network="configForm" :config-invalid="false" :hide-secure-mode="true"
                             :direct-targets="pairTargets" :managed-target="configMember ? pairTarget(configMember) : undefined"
+                            :enhanced-tcp-applied="configMember?.enhanced_tcp_punch_enabled"
+                            :enhanced-faketcp-applied="configMember?.enhanced_faketcp_punch_enabled"
                             :enhanced-udp-applied="configMember?.enhanced_udp_punch_enabled"
                             :edit-vpn-portal-clients="true" />
                     </TabPanel>

@@ -194,6 +194,12 @@ core_clap:
   need_p2p:
     en: "announce that other peers should proactively establish p2p connections to this node even when they enable lazy-p2p"
     zh-CN: "声明即使其他节点启用了 lazy-p2p，也应主动与当前节点建立P2P连接"
+  enable_enhanced_tcp_punch:
+    en: "Enable paired symmetric TCP hole punching (E1) with compatible peers"
+    zh-CN: "启用增强 TCP 打洞（E1），仅用于双方均支持的双端对称 NAT"
+  enable_enhanced_faketcp_punch:
+    en: "Enable paired symmetric FakeTCP hole punching (E2) with compatible peers"
+    zh-CN: "启用增强 FakeTCP 打洞（E2），仅用于双方均支持的双端对称 NAT"
   disable_tcp_hole_punching:
     en: "disable tcp hole punching"
     zh-CN: "禁用TCP打洞功能"

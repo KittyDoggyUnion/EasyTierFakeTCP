@@ -260,6 +260,13 @@ disable_encryption_help: Disable encryption for peers communication. Encryption 
 disable_tcp_hole_punching: Disable TCP Hole Punching
 disable_tcp_hole_punching_help: Disable tcp hole punching
 
+enable_enhanced_tcp_punch: Enhanced TCP hole punching (E1)
+enable_enhanced_tcp_punch_help: Enabled by default. Try measured and predicted endpoints when both TCP NATs are symmetric and both peers support E1. Turning it off keeps ordinary TCP punching.
+enable_enhanced_faketcp_punch: Enhanced FakeTCP hole punching (E2)
+enable_enhanced_faketcp_punch_help: Enabled by default. Use bounded attempts and first-frame protection when both TCP NATs are symmetric and both peers support E2. Turning it off keeps ordinary FakeTCP punching.
+tcp_punch_applied: The core confirmed this setting. The other peer must also support it.
+tcp_punch_blocked: This node disables the required hole punching.
+tcp_punch_unknown: Core support is unconfirmed. A saved value does not imply activation.
 enable_enhanced_udp_punch: Enhanced UDP hole punching
 enable_enhanced_udp_punch_help: Enabled by default. Tries egress samples and multiple candidates only when UDP punching is allowed. Turn off to use the original procedure. Active flows stay on their existing paths.
 enhanced_udp_inactive: Current node settings prevent enhanced UDP punching.

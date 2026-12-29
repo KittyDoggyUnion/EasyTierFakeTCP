@@ -261,6 +261,13 @@ disable_encryption_help: 禁用对等节点通信的加密。注意：默认启�
 disable_tcp_hole_punching: 禁用TCP打洞
 disable_tcp_hole_punching_help: 禁用TCP打洞功能
 
+enable_enhanced_tcp_punch: 增强 TCP 打洞（E1）
+enable_enhanced_tcp_punch_help: 默认开启。双方 TCP 均为对称 NAT 且都支持 E1 时，按测量结果尝试直连。关闭后保留普通 TCP 打洞。
+enable_enhanced_faketcp_punch: 增强 FakeTCP 打洞（E2）
+enable_enhanced_faketcp_punch_help: 默认开启。双方 TCP 均为对称 NAT 且都支持 E2 时，尝试受限并行和握手首帧保护。关闭后保留普通 FakeTCP 打洞。
+tcp_punch_applied: 内核已确认此设置，仍需对端支持。
+tcp_punch_blocked: 当前节点已禁用相关打洞，此增强不生效。
+tcp_punch_unknown: 尚未确认内核支持，保存设置不代表已启用。
 enable_enhanced_udp_punch: 增强 UDP 打洞
 enable_enhanced_udp_punch_help: 默认开启。仅对允许的 UDP 打洞尝试使用出口样本和多个候选。关闭恢复原有流程，不影响正在传输的流。
 enhanced_udp_inactive: 当前节点的打洞设置优先，增强操作不生效。

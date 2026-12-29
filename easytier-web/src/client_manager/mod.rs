@@ -604,7 +604,8 @@ impl
             let retain_saved_dns = heartbeat.support_dns_config_patch != Some(true);
             let retain_comments = !heartbeat.support_port_forward_comments;
             let retain_p2p = heartbeat.support_direct_rules_patch != Some(true);
-            let retain_saved = retain_saved_dns || retain_comments || retain_p2p;
+            let retain_tcp = heartbeat.support_enhanced_tcp_patch != Some(true);
+            let retain_saved = retain_saved_dns || retain_comments || retain_p2p || retain_tcp;
             let saved = if retain_saved || source.is_none() {
                 self.storage
                     .db()
@@ -618,6 +619,10 @@ impl
                 let mut saved = saved
                     .get_network_config()
                     .map_err(RemoteClientError::PersistentError)?;
+                if retain_tcp && saved.network_name == config.network_name {
+                    config.enable_enhanced_tcp_punch = saved.enable_enhanced_tcp_punch;
+                    config.enable_enhanced_faketcp_punch = saved.enable_enhanced_faketcp_punch;
+                }
                 if retain_p2p && saved.network_name == config.network_name {
                     config.direct_rules = saved.direct_rules;
                     config.enable_enhanced_udp_punch = saved.enable_enhanced_udp_punch;

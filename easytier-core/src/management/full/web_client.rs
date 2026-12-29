@@ -439,6 +439,7 @@ fn build_heartbeat_request(
         support_dns_config_patch: Some(true),
         support_port_forward_comments: true,
         support_direct_rules_patch: Some(true),
+        support_enhanced_tcp_patch: Some(true),
     }
 }
 

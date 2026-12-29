@@ -151,7 +151,7 @@ where
         identify: T,
         form: &mut NetworkConfig,
     ) -> Result<(), RemoteClientError<E>> {
-        if form.direct_rules.is_some() && form.enable_enhanced_udp_punch.is_some() {
+        if form.direct_rules.is_some() && form.enable_enhanced_udp_punch.is_some() && form.enable_enhanced_tcp_punch.is_some() && form.enable_enhanced_faketcp_punch.is_some() {
             return Ok(());
         }
         let Some(id) = form
@@ -175,6 +175,8 @@ where
                 form.enable_enhanced_udp_punch = form
                     .enable_enhanced_udp_punch
                     .or(saved.enable_enhanced_udp_punch);
+                form.enable_enhanced_tcp_punch = form.enable_enhanced_tcp_punch.or(saved.enable_enhanced_tcp_punch);
+                form.enable_enhanced_faketcp_punch = form.enable_enhanced_faketcp_punch.or(saved.enable_enhanced_faketcp_punch);
             }
         }
         Ok(())

@@ -58,7 +58,6 @@ impl Default for StunServerConfig {
 pub trait StunInfoProvider: Send + Sync {
     fn get_stun_info(&self) -> StunInfo;
 
-    #[cfg(test)] // CDE-LAB
     fn tcp_trial_history(&self) -> Option<(i64, [SocketAddr; 3])> {
         None
     }
@@ -504,7 +503,6 @@ where
     R: StunSocketRuntime,
     D: StunDnsRuntime + ?Sized,
 {
-    #[cfg(test)] // CDE-LAB
     fn tcp_trial_history(&self) -> Option<(i64, [SocketAddr; 3])> {
         use crate::proto::common::nat_probe::State;
 

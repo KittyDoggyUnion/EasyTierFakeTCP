@@ -97,11 +97,13 @@ where
         self.peer_manager.list_peer_snapshots().await
     }
 
-    pub(crate) fn active_p2p_config(&self) -> (Option<crate::proto::common::DirectRules>, bool) {
+    pub(crate) fn active_p2p_config(&self) -> (Option<crate::proto::common::DirectRules>, bool, bool, bool) {
         let config = self.runtime_config.snapshot();
         (
             config.peer.direct_rules.clone(),
             config.peer.flags.enable_enhanced_udp_punch,
+            config.peer.flags.enable_enhanced_tcp_punch,
+            config.peer.flags.enable_enhanced_faketcp_punch,
         )
     }
 

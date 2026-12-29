@@ -40,6 +40,8 @@ message InstanceConfigPatch {
   core_config.DnsConfigRaw dns = 19;
   common.DirectRules direct_rules = 20;
   optional bool enable_enhanced_udp_punch = 21;
+  optional bool enable_enhanced_tcp_punch = 22;
+  optional bool enable_enhanced_faketcp_punch = 23;
 }
 
 message VpnPortalClientPatch {

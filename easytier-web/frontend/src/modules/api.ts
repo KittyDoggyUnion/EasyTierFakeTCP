@@ -90,6 +90,8 @@ export interface CentralNetworkDetail extends CentralNetworkSummary {
 export interface CentralNetworkMember {
     direct_rules_applied?: boolean | null;
     enhanced_udp_punch_enabled?: boolean | null;
+    enhanced_tcp_punch_enabled?: boolean | null;
+    enhanced_faketcp_punch_enabled?: boolean | null;
     member_id: string;
     device_id: string;
     hostname: string | null;

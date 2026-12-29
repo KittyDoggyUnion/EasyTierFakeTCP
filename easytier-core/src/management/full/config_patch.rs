@@ -123,6 +123,8 @@ where
             disable_relay_data: patch.disable_relay_data,
             prefer_peer_relay: patch.prefer_peer_relay,
             enable_enhanced_udp_punch: patch.enable_enhanced_udp_punch,
+            enable_enhanced_tcp_punch: patch.enable_enhanced_tcp_punch,
+            enable_enhanced_faketcp_punch: patch.enable_enhanced_faketcp_punch,
             ..Default::default()
         });
         if let Some(enabled) = patch.ipv6_public_addr_provider {

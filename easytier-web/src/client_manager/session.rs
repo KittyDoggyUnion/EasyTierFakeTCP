@@ -571,6 +571,7 @@ impl SessionRpcService {
         (a.support_dns_config_patch == Some(true)) == (b.support_dns_config_patch == Some(true))
             && a.support_port_forward_comments == b.support_port_forward_comments
             && a.support_direct_rules_patch == b.support_direct_rules_patch
+            && a.support_enhanced_tcp_patch == b.support_enhanced_tcp_patch
     }
 
     fn store_latest_heartbeat_req(

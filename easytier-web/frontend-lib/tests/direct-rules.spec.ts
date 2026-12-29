@@ -36,6 +36,10 @@ describe('per-peer direct protocol selector', () => {
       const form = normalizeNetworkConfig({ ...DEFAULT_NETWORK_CONFIG(), enable_enhanced_udp_punch: value })
       const saved = toBackendNetworkConfig(form)
       expect(saved.enable_enhanced_udp_punch).toBe(value)
+      for (const key of ['enable_enhanced_tcp_punch', 'enable_enhanced_faketcp_punch'] as const) {
+        expect(DEFAULT_NETWORK_CONFIG()[key]).toBe(true)
+        expect(toBackendNetworkConfig(normalizeNetworkConfig({ ...form, [key]: value }))[key]).toBe(value)
+      }
     }
   })
 
