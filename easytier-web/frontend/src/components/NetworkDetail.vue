@@ -1451,7 +1451,7 @@ const switchTab = async (tab: string) => {
 
         <!-- node detail drawer -->
         <Drawer :visible="nodeDetailVisible" @update:visible="closeNodeDetail" position="right"
-            class="console-node-drawer" :style="{ width: 'min(48rem, 100vw)' }">
+            class="console-node-drawer" :style="{ width: 'min(60rem, 100vw)' }">
             <template #header>
                 <div class="node-drawer-heading">
                     <span class="node-drawer-icon pi pi-desktop" aria-hidden="true"></span>
@@ -1517,7 +1517,7 @@ const switchTab = async (tab: string) => {
                                     <button type="button" class="node-link-toggle" :aria-expanded="!!expandedLinks[data.key]"
                                         @click.stop="toggleNodeLinks(data.key)">
                                         <i :class="expandedLinks[data.key] ? 'pi pi-chevron-down' : 'pi pi-chevron-right'" />
-                                        {{ data.hostname || `#${data.peer_id}` }}
+                                        <span class="node-peer-name" :title="data.hostname || undefined">{{ data.hostname || `#${data.peer_id}` }}</span>
                                     </button>
                                 </template>
                             </Column>
@@ -1668,7 +1668,15 @@ const switchTab = async (tab: string) => {
 </template>
 
 <style scoped>
-.node-link-toggle { display:inline-flex; gap:.4rem; align-items:center; cursor:pointer; background:none; color:inherit; text-align:left; overflow-wrap:anywhere; }
+.node-link-toggle { display: inline-flex; align-items: center; gap: .4rem; max-width: 100%; cursor: pointer; background: none; color: inherit; text-align: left; }
+.node-link-toggle .pi { flex: none; }
+.node-peer-name { white-space: nowrap; max-width: 20rem; overflow: hidden; text-overflow: ellipsis; }
+.node-drawer-mobile-peer-heading strong { min-width: 0; overflow-wrap: anywhere; }
+.node-drawer-desktop-peers :deep(.p-datatable-thead > tr > th),
+.node-drawer-desktop-peers :deep(.p-datatable-tbody > tr:not(.p-datatable-row-expansion) > td) {
+    padding-inline: .75rem;
+    white-space: nowrap;
+}
 .member-card-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));

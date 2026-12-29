@@ -962,6 +962,40 @@ test('node detail distinguishes a past TCP result from a fresh UDP observation a
     if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/nat-recovered.png`, animations: 'disabled' });
 });
 
+test('peer hostnames stay readable at desktop and phone widths', async t => {
+    const names = ['asrock', 'Laptop-Octavius', 'PublicServer_aliyun-ecs', 'server', 'ServerOcto', 'edge'.repeat(24)];
+    const { page } = await open(t, `/h/networks/${id(100)}`, {}, state => {
+        state.lang = 'cn';
+        state.networks[0].network_id = id(100);
+        state.nodeRoutes = names.map((hostname, i) => ({
+            peer_id: i + 2, hostname, cost: 2, ipv4_addr: { address: { addr: 168558594 + i }, network_length: 16 },
+            stun_info: { udp_nat_type: 'PortRestricted', tcp_nat_type: 'Symmetric' }, path_latency: 62,
+        }));
+    });
+    await page.getByRole('button', { name: '节点详情' }).click();
+    const drawer = page.locator('.console-node-drawer');
+    const cells = drawer.locator('.node-drawer-desktop-peers .node-peer-name');
+    await cells.first().waitFor();
+    for (const width of [1440, 820]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const name of names) {
+            const label = drawer.locator('.node-drawer-desktop-peers').getByText(name, { exact: true });
+            assert.equal(await label.getAttribute('title'), name);
+            const size = await label.evaluate(el => [el.scrollWidth, el.clientWidth, el.getClientRects().length, getComputedStyle(el).whiteSpace]);
+            assert.equal(size[3], 'nowrap');
+            if (name.length < 40) assert.ok(size[0] <= size[1] + 1, name);
+        }
+        if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/names-${width}.png`, animations: 'disabled' });
+    }
+    await page.setViewportSize({ width: 390, height: 850 });
+    const phone = drawer.locator('.node-drawer-mobile-peers');
+    await phone.waitFor();
+    assert.ok(await phone.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await phone.getByRole('button', { name: names[2] }).click();
+    await phone.locator('.peer-details').waitFor();
+    if (screenshotDir) await drawer.screenshot({ path: `${screenshotDir}/names-390.png`, animations: 'disabled' });
+});
+
 test('node detail expands one peer with scheduling, traffic and relay-only evidence', async t => {
     const { page, state } = await open(t, `/h/networks/${id(100)}`, {}, state => {
         state.lang = 'cn';
