@@ -373,8 +373,12 @@ where
             attempts,
             "tcp hole punch server connect attempt failed"
         );
-        let sleep_ms = rand::thread_rng().gen_range(10..100);
-        crate::foundation::time::sleep(Duration::from_millis(sleep_ms)).await;
+        // Jitter spaces successive dials. Once there are no dials left,
+        // return immediately so the initiator can install its listener.
+        if attempts < max_attempts && start.elapsed() < Duration::from_secs(10) {
+            let sleep_ms = rand::thread_rng().gen_range(10..100);
+            crate::foundation::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
     }
 
     tracing::warn!(
@@ -1571,5 +1575,40 @@ mod tests {
             TcpPunchTransport::FakeTcp.listen_purpose(peer_addr),
             TcpListenPurpose::FakeTcpHolePunch { peer_addr }
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jitter_only_separates_attempts_and_never_delays_the_listener() {
+        #[derive(Default)]
+        struct Unreachable(Mutex<Vec<tokio::time::Instant>>);
+        #[async_trait]
+        impl VirtualTcpSocketFactory for Unreachable {
+            type Socket = crate::host::testkit::TestTcpSocket;
+            async fn connect_tcp(&self, _: TcpConnectOptions) -> anyhow::Result<Self::Socket> {
+                self.0.lock().unwrap().push(tokio::time::Instant::now());
+                Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into())
+            }
+        }
+        for transport in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            for limit in [1, 5] {
+                let host = Arc::new(Unreachable::default());
+                let result = try_connect_to_remote(
+                    host.clone(),
+                    Arc::new(RecordingSink::default()),
+                    SocketAddr::from(([198, 51, 100, 7], 40000)),
+                    23456,
+                    SocketContext::default(),
+                    transport,
+                    TcpHolePunchAdmission::Server,
+                    limit,
+                )
+                .await;
+                assert!(result.is_err());
+                let dials = host.0.lock().unwrap();
+                assert_eq!(dials.len(), limit as usize);
+                assert!(dials.windows(2).all(|w| w[1] > w[0]));
+                assert_eq!(*dials.last().unwrap(), tokio::time::Instant::now());
+            }
+        }
     }
 }
