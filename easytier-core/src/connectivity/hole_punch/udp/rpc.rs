@@ -246,16 +246,21 @@ where
         dst_peer_id: PeerId,
         request: SelectPunchListener,
     ) -> Result<CoreSelectPunchListenerResponse, UdpHolePunchSignalError> {
+        super::super::diagnostics::stage("select_listener");
+        let started = std::time::Instant::now();
         let response = self
             .rpc_stub(dst_peer_id)
             .select_punch_listener(
                 BaseController::default(),
                 select_listener_request_to_rpc(request),
             )
-            .await
-            .map_err(map_rpc_error)?;
-
-        select_listener_response_from_rpc(response)
+            .await;
+        super::super::diagnostics::observe(|trace| {
+            trace.listener_ms = Some(started.elapsed().as_millis() as u64);
+        });
+        let response = select_listener_response_from_rpc(response.map_err(map_rpc_error)?)?;
+        super::super::diagnostics::stage("listener_ready");
+        Ok(response)
     }
 
     async fn send_punch_packet_cone(

@@ -257,6 +257,26 @@ message PunchDiagnostic {
   string role = 7;
   int64 retry_at = 8;
   bool path_unavailable = 9;
+  // Management snapshots only. Older nodes omit this message.
+  PunchTrace trace = 10;
+}
+
+// One bounded, local observation, never sent to the peer being punched.
+message PunchTrace {
+  uint64 started_at_ms = 1;
+  uint64 elapsed_ms = 2;
+  uint32 attempt = 3;
+  uint64 series_elapsed_ms = 4;
+  repeated string strategies = 5;
+  string stage = 6;
+  uint32 predicted_windows = 7;
+  uint32 candidate_hits = 8;
+  optional uint64 listener_ms = 9;
+  string connection_id = 10;
+  // Empty unless the actual admission occurred in the observed attempt.
+  string admitted_strategy = 11;
+  uint32 round = 12;
+  optional uint32 winning_slot = 13;
 }
 
 // Routes still carry just the two NAT types.

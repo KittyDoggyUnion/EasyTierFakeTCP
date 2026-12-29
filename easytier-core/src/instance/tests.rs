@@ -1718,6 +1718,32 @@ virtual_ip = "10.82.0.2/24"
     }
 
     #[tokio::test]
+    async fn disabled_punch_services_are_not_published_during_startup() {
+        let mut config = test_config("punch-disabled");
+        config.peer.snapshot.flags.disable_udp_hole_punching = true;
+        config.peer.snapshot.flags.disable_tcp_hole_punching = true;
+        config.peer.snapshot.flags.disable_faketcp_hole_punching = true;
+        let (sink, _receiver) = tokio::sync::mpsc::channel(16);
+        let instance = CoreInstance::new(config, adapters(None, Arc::new(sink))).unwrap();
+        instance.start().await.unwrap();
+        let manager = &instance.peer_manager;
+        let rpc = manager.get_peer_rpc_mgr();
+        for name in ["UdpHolePunchRpc", "TcpHolePunchRpc", "FakeTcpHolePunchRpc"] {
+            let desc = crate::proto::common::RpcDescriptor {
+                domain_name: manager.network_name().into(),
+                service_name: name.into(),
+                proto_name: name.into(),
+                method_index: 1,
+            };
+            assert!(
+                rpc.rpc_server().registry().get_method_name(&desc).is_none(),
+                "{name}"
+            );
+        }
+        instance.stop().await;
+    }
+
+    #[tokio::test]
     async fn aborting_host_prepare_runs_unified_cleanup() {
         #[derive(Default)]
         struct BlockingPrepareRuntimeHost {
@@ -1746,12 +1772,40 @@ virtual_ip = "10.82.0.2/24"
         let (packet_sink, _packet_receiver) = tokio::sync::mpsc::channel(16);
         let mut adapters = adapters(None, Arc::new(packet_sink));
         adapters.instance_runtime = runtime_host.clone();
+        adapters.protocol = Some(Arc::new(CoreClientProtocolUpgrader::new(
+            CoreClientProtocolConfig {
+                faketcp: true,
+                ..Default::default()
+            },
+        )));
         let instance = CoreInstance::new(test_config("aborted-host-prepare"), adapters).unwrap();
         let start = tokio::spawn({
             let instance = instance.clone();
             async move { instance.start().await }
         });
         runtime_host.prepare_started.notified().await;
+
+        // Traffic can already reach this instance while host preparation is
+        // blocked. A missing RPC here would suppress retries for an hour.
+        let manager = &instance.peer_manager;
+        let rpc = manager.get_peer_rpc_mgr();
+        let registered = |name: &str| {
+            rpc.rpc_server()
+                .registry()
+                .get_method_name(&crate::proto::common::RpcDescriptor {
+                    domain_name: manager.network_name().into(),
+                    service_name: name.into(),
+                    proto_name: name.into(),
+                    method_index: 1,
+                })
+                .is_some()
+        };
+        assert!(registered("UdpHolePunchRpc"));
+        #[cfg(feature = "tcp-hole-punch")]
+        {
+            assert!(registered("TcpHolePunchRpc"));
+            assert!(registered("FakeTcpHolePunchRpc"));
+        }
 
         start.abort();
         assert!(start.await.unwrap_err().is_cancelled());
@@ -1762,6 +1816,9 @@ virtual_ip = "10.82.0.2/24"
         })
         .await
         .expect("aborted Host prepare should stop the instance");
+        assert!(!registered("UdpHolePunchRpc"));
+        assert!(!registered("TcpHolePunchRpc"));
+        assert!(!registered("FakeTcpHolePunchRpc"));
 
         assert!(!instance.is_ready());
         assert_eq!(runtime_host.shutdown_calls.load(Ordering::Relaxed), 1);

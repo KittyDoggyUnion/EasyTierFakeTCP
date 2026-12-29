@@ -1,10 +1,13 @@
 //! Recent punch observations for a single instance. No packet payloads,
 //! addresses, credentials, RPC error text or cross-instance state.
-use crate::{config::PeerId, proto::common::PunchDiagnostic};
+use crate::{
+    config::PeerId,
+    proto::common::{PunchDiagnostic, PunchTrace},
+};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
@@ -52,7 +55,8 @@ struct Entry {
     value: PunchDiagnostic,
     selection: Option<Reason>,
     required_by_peer: bool,
-    attempt: Option<Arc<()>>,
+    attempt: Option<Arc<Observation>>,
+    series: Option<(Instant, u32)>,
     admitted_id: Option<String>,
 }
 
@@ -175,9 +179,21 @@ impl PunchBook {
         role: &'static str,
     ) -> Attempt {
         let key = (id, protocol);
-        let token = Arc::new(());
         let mut records = self.0.lock().unwrap();
         let record = entry(&mut records, key);
+        let started = Instant::now();
+        let (first, count) = record.series.get_or_insert((started, 0));
+        *count = count.saturating_add(1);
+        let token = Arc::new(Observation {
+            first: *first,
+            started,
+            trace: Mutex::new(PunchTrace {
+                started_at_ms: sampled_at_ms(),
+                attempt: *count,
+                ..Default::default()
+            }),
+        });
+        record.value.trace = None;
         record.attempt = Some(token.clone());
         record.value.role = role.into();
         record.value.attempt_at = now();
@@ -196,9 +212,25 @@ impl PunchBook {
         let mut records = self.0.lock().unwrap();
         let rec = entry(&mut records, (id, protocol));
         rec.admitted_id = Some(conn.to_owned());
-        if rec.attempt.take().is_none() {
+        rec.series = None;
+        // A simultaneous inbound UDP connection is not evidence that our
+        // outgoing prediction won. Only trust the exact accepting future.
+        let active = rec.attempt.take().filter(|token| {
+            ACTIVE
+                .try_with(|current| Arc::ptr_eq(token, current))
+                .unwrap_or(false)
+        });
+        let mut trace = if let Some(token) = active {
+            let mut trace = token.snapshot();
+            trace.admitted_strategy = trace.strategies.last().cloned().unwrap_or_default();
+            trace
+        } else {
             rec.value.role = "responder".into();
-        }
+            PunchTrace::default()
+        };
+        trace.connection_id = conn.into();
+        trace.stage = "admitted".into();
+        rec.value.trace = Some(trace);
         rec.value.outcome = "admitted".into();
         rec.value.attempt_at = now();
         rec.value.retry_at = 0;
@@ -233,7 +265,13 @@ impl PunchBook {
             .unwrap()
             .values()
             .filter(|record| visible.contains(&record.value.peer_id))
-            .map(|record| record.value.clone())
+            .map(|record| {
+                let mut value = record.value.clone();
+                if let Some(active) = &record.attempt {
+                    value.trace = Some(active.snapshot());
+                }
+                value
+            })
             .collect::<Vec<_>>();
         let at = now();
         for row in &mut rows {
@@ -246,15 +284,75 @@ impl PunchBook {
     }
 }
 
+// Only the current attempt and the most recent terminal observation are kept.
+// No packet contents, port numbers, network identities or unbounded history.
+struct Observation {
+    first: Instant,
+    started: Instant,
+    trace: Mutex<PunchTrace>,
+}
+
+impl Observation {
+    fn snapshot(&self) -> PunchTrace {
+        let mut value = self.trace.lock().unwrap().clone();
+        let end = Instant::now();
+        value.elapsed_ms = end.duration_since(self.started).as_millis() as u64;
+        value.series_elapsed_ms = end.duration_since(self.first).as_millis() as u64;
+        value
+    }
+}
+
+tokio::task_local! {
+    static ACTIVE: Arc<Observation>;
+}
+
+// The scope follows a future between executor threads. Unrelated inbound
+// connections and standalone calls outside the scheduler have no scope.
+pub(crate) fn observe(update: impl FnOnce(&mut PunchTrace)) {
+    let _ = ACTIVE.try_with(|active| update(&mut active.trace.lock().unwrap()));
+}
+
+pub(crate) fn stage(name: &'static str) {
+    observe(|trace| trace.stage = name.into());
+}
+
+pub(crate) fn strategy(name: &'static str) {
+    observe(|trace| {
+        if trace.strategies.last().map(String::as_str) != Some(name) {
+            trace.strategies.push(name.into());
+        }
+        trace.stage = "probing".into();
+    });
+}
+
 // A late timeout, abort or previous incarnation of a peer cannot overwrite
 // the outcome of a newer attempt. Aborted tasks release their slot on drop.
 pub(crate) struct Attempt {
     book: PunchBook,
     key: Key,
-    token: Arc<()>,
+    token: Arc<Observation>,
 }
 
 impl Attempt {
+    pub(crate) async fn track<T>(
+        &self,
+        name: &'static str,
+        round: u32,
+        action: impl std::future::Future<Output = T>,
+    ) -> T {
+        ACTIVE
+            .scope(self.token.clone(), async {
+                strategy(name);
+                observe(|trace| trace.round = round);
+                action.await
+            })
+            .await
+    }
+
+    pub(crate) async fn resume<T>(&self, action: impl std::future::Future<Output = T>) -> T {
+        ACTIVE.scope(self.token.clone(), action).await
+    }
+
     pub(crate) fn peer(&self) -> PeerId {
         self.key.0
     }
@@ -278,6 +376,10 @@ impl Attempt {
             return;
         }
         record.attempt = None;
+        record.value.trace = Some(self.token.snapshot());
+        if reason == Reason::Admitted {
+            record.series = None;
+        }
         let at = now();
         let name: &'static str = reason.into();
         record.value.outcome = name.into();
@@ -299,6 +401,75 @@ impl Drop for Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trace_attributes_only_the_admitted_strategy_and_resets_after_close() {
+        let book = PunchBook::default();
+        let first = book.attempt(2, "udp", "initiator");
+        first
+            .track("udp_cone", 0, async {
+                stage("select_listener");
+                observe(|trace| trace.listener_ms = Some(5000));
+            })
+            .await;
+        first.finish(Reason::RpcTimeout);
+        let failed = book.snapshot(&[2]).remove(0).trace.unwrap();
+        assert_eq!(failed.listener_ms, Some(5000));
+        assert!(failed.admitted_strategy.is_empty());
+        assert_eq!(failed.stage, "select_listener");
+
+        let second = book.attempt(2, "udp", "initiator");
+        second
+            .track("udp_sym_to_cone", 1, async {
+                strategy("udp_predicted_window");
+                observe(|trace| trace.predicted_windows = 3);
+                let in_progress = book.snapshot(&[2]).remove(0).trace.unwrap();
+                assert!(in_progress.admitted_strategy.is_empty());
+                strategy("udp_random");
+                book.admitted(2, "udp", "winner");
+            })
+            .await;
+        drop(second);
+        let row = book.snapshot(&[2]).remove(0);
+        let trace = row.trace.unwrap();
+        assert_eq!(row.role, "initiator");
+        assert_eq!(trace.attempt, 2);
+        assert_eq!(trace.predicted_windows, 3);
+        assert_eq!(trace.listener_ms, None);
+        assert_eq!(trace.connection_id, "winner");
+        assert_eq!(trace.admitted_strategy, "udp_random");
+        assert_eq!(
+            trace.strategies,
+            ["udp_sym_to_cone", "udp_predicted_window", "udp_random"]
+        );
+        book.closed(2, "udp", "winner");
+        let _new = book.attempt(2, "udp", "initiator");
+        let trace = book.snapshot(&[2]).remove(0).trace.unwrap();
+        assert_eq!(trace.attempt, 1);
+        assert!(trace.admitted_strategy.is_empty());
+        assert!(trace.connection_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn simultaneous_inbound_does_not_borrow_a_pending_prediction() {
+        let book = PunchBook::default();
+        let outgoing = book.attempt(3, "udp", "initiator");
+        outgoing
+            .track("udp_predicted_window", 1, async {
+                let other = book.clone();
+                tokio::spawn(async move { other.admitted(3, "udp", "incoming") })
+                    .await
+                    .unwrap();
+            })
+            .await;
+        outgoing.finish(Reason::Failed);
+        let row = book.snapshot(&[3]).remove(0);
+        assert_eq!(row.role, "responder");
+        assert_eq!(row.outcome, "admitted");
+        let trace = row.trace.unwrap();
+        assert_eq!(trace.connection_id, "incoming");
+        assert!(trace.admitted_strategy.is_empty());
+    }
 
     #[test]
     fn outcome_survives_cancellation_and_a_later_scheduling_decision() {

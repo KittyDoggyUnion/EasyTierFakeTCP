@@ -111,6 +111,16 @@ where
             .set_route_cost_fn(self.peer_center.get_cost_calculator())
             .await;
 
+        // A peer may call immediately after learning the first route. Even a
+        // transient missing service puts it into a long retry cooldown.
+        if let Some(udp) = &self.udp_hole_punch {
+            udp.start_responder().await;
+        }
+        #[cfg(feature = "tcp-hole-punch")]
+        if let Some(tcp) = &self.tcp_hole_punch {
+            tcp.start_responders();
+        }
+
         self.start_listener().await?;
         let packet_receiver = self
             .packet_receiver
@@ -125,7 +135,7 @@ where
         }
         #[cfg(feature = "tcp-hole-punch")]
         if let Some(tcp_hole_punch) = &self.tcp_hole_punch {
-            tcp_hole_punch.run();
+            tcp_hole_punch.start_clients();
         }
         if let Some(manual) = &self.manual {
             manual.start();
@@ -147,7 +157,7 @@ where
             self.start_packet_proxy().await?;
         }
         if let Some(udp_hole_punch) = &self.udp_hole_punch {
-            udp_hole_punch.start().await?;
+            udp_hole_punch.start_client();
         }
         self.peer_center.init().await;
         #[cfg(feature = "derp")]

@@ -231,9 +231,13 @@ where
                 let target = attempt.peer();
                 let expected = self.runtime.enhanced_punch(target).then_some(target);
                 let (session, url) = socket.into_connected();
-                match self
-                    .transport_sink
-                    .add_client_transport(expected, session, url)
+                match attempt
+                    .resume(async {
+                        super::super::diagnostics::stage("admission");
+                        self.transport_sink
+                            .add_client_transport(expected, session, url)
+                            .await
+                    })
                     .await
                 {
                     Ok(()) => {
@@ -282,12 +286,17 @@ where
                 self.peer_source
                     .punches()
                     .attempt(task_info.dst_peer_id, "udp", "initiator");
-            let ret = punch_cone_to_cone(
-                self.runtime.clone(),
-                self.signaling.clone(),
-                task_info.dst_peer_id,
-            )
-            .await;
+            let ret = attempt
+                .track(
+                    "udp_cone",
+                    0,
+                    punch_cone_to_cone(
+                        self.runtime.clone(),
+                        self.signaling.clone(),
+                        task_info.dst_peer_id,
+                    ),
+                )
+                .await;
             let ret = self.map_client_result(task_info.dst_peer_id, ret);
 
             if self
@@ -305,7 +314,7 @@ where
     async fn sym_to_cone(self: Arc<Self>, task_info: UdpPunchTaskInfo) -> Result<(), Error> {
         let mut backoff =
             BackOff::new(vec![1000, 1000, 2000, 4000, 4000, 8000, 8000, 16000, 64000]);
-        let mut round = 0;
+        let mut round = 0u32;
         let mut port_idx = rand::random();
 
         loop {
@@ -318,12 +327,17 @@ where
                     self.peer_source
                         .punches()
                         .attempt(task_info.dst_peer_id, "udp", "initiator");
-                let ret = punch_cone_to_cone(
-                    self.runtime.clone(),
-                    self.signaling.clone(),
-                    task_info.dst_peer_id,
-                )
-                .await;
+                let ret = attempt
+                    .track(
+                        "udp_cone",
+                        0,
+                        punch_cone_to_cone(
+                            self.runtime.clone(),
+                            self.signaling.clone(),
+                            task_info.dst_peer_id,
+                        ),
+                    )
+                    .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
                 if self.handle_punch_result(attempt, ret, None, None).await {
                     break;
@@ -339,13 +353,17 @@ where
                     .attempt(task_info.dst_peer_id, "udp", "initiator");
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
-                self.sym_to_cone_client
-                    .punch_and_admit(
-                        task_info.dst_peer_id,
-                        round,
-                        &mut port_idx,
-                        task_info.my_nat_type,
-                        self.transport_sink.as_ref(),
+                attempt
+                    .track(
+                        "udp_sym_to_cone",
+                        round.saturating_add(1),
+                        self.sym_to_cone_client.punch_and_admit(
+                            task_info.dst_peer_id,
+                            round,
+                            &mut port_idx,
+                            task_info.my_nat_type,
+                            self.transport_sink.as_ref(),
+                        ),
                     )
                     .await
             };
@@ -395,9 +413,17 @@ where
                     .punches()
                     .attempt(route.peer, "udp", "initiator");
                 tracing::info!(peer=route.peer,round,kind=?route.kind,"paired UDP begin");
-                let ret = self
-                    .both_easy_sym_client
-                    .punch_paired(route, self.transport_sink.as_ref())
+                let method = match route.kind {
+                    super::paired::Kind::Mixed(_) => "udp_paired_mixed",
+                    super::paired::Kind::Interleaved => "udp_paired_interleaved",
+                };
+                let ret = attempt
+                    .track(
+                        method,
+                        round,
+                        self.both_easy_sym_client
+                            .punch_paired(route, self.transport_sink.as_ref()),
+                    )
                     .await;
                 (attempt, ret)
             };
@@ -507,12 +533,17 @@ where
                     self.peer_source
                         .punches()
                         .attempt(task_info.dst_peer_id, "udp", "initiator");
-                let ret = punch_cone_to_cone(
-                    self.runtime.clone(),
-                    self.signaling.clone(),
-                    task_info.dst_peer_id,
-                )
-                .await;
+                let ret = attempt
+                    .track(
+                        "udp_cone",
+                        0,
+                        punch_cone_to_cone(
+                            self.runtime.clone(),
+                            self.signaling.clone(),
+                            task_info.dst_peer_id,
+                        ),
+                    )
+                    .await;
                 let ret = self.map_client_result(task_info.dst_peer_id, ret);
                 if self.handle_punch_result(attempt, ret, None, None).await {
                     break;
@@ -528,13 +559,17 @@ where
                     .attempt(task_info.dst_peer_id, "udp", "initiator");
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
-                self.both_easy_sym_client
-                    .do_hole_punching(
-                        task_info.dst_peer_id,
-                        task_info.my_nat_type,
-                        task_info.dst_nat_type,
-                        &mut round,
-                        self.transport_sink.as_ref(),
+                attempt
+                    .track(
+                        "udp_both_regular",
+                        0,
+                        self.both_easy_sym_client.do_hole_punching(
+                            task_info.dst_peer_id,
+                            task_info.my_nat_type,
+                            task_info.dst_nat_type,
+                            &mut round,
+                            self.transport_sink.as_ref(),
+                        ),
                     )
                     .await
             };

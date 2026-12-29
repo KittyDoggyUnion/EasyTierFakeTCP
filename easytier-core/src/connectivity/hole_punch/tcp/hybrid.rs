@@ -247,6 +247,10 @@ async fn conduct<H: TcpHolePunchHost>(
         anyhow::bail!("all planned targets silent");
     };
     let chosen = aims[slot].context("unplanned winner")?;
+    crate::connectivity::hole_punch::diagnostics::observe(|trace| {
+        trace.winning_slot = Some(slot as u32);
+        trace.stage = "validate_socket".into();
+    });
     tracing::debug!(
         "enhanced_tcp stage=winner protocol={} role={} round={} slot={} target={}",
         protocol.name(),
@@ -262,6 +266,7 @@ async fn conduct<H: TcpHolePunchHost>(
     } else {
         TcpHolePunchAdmission::Client
     };
+    crate::connectivity::hole_punch::diagnostics::stage("admission");
     sink.add_connected_transport(socket, protocol.url(chosen), side)
         .await?;
     Ok(())

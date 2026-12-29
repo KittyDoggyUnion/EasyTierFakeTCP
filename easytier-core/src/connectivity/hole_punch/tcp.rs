@@ -654,28 +654,46 @@ where
         }
         let attempt = caller.map(|id| self.punches.attempt(id, transport.name(), "responder"));
         tasks.spawn(async move {
-            if let Some(r)=round {
-                let outcome=enhanced::hybrid::run(r,host,transport_sink,socket_context,policies.as_ref(),stun.as_ref()).await;
-                if let Some(attempt)=attempt{attempt.finish(outcome);}
-                return;
-            }
-            let result = try_connect_to_remote(
-                host,
-                transport_sink,
-                remote_mapped_addr,
-                local_port,
-                socket_context,
-                transport,
-                TcpHolePunchAdmission::Client,
-                5,
-            )
-            .await;
-            if let Some(attempt) = attempt {
-                attempt.finish(if result.is_ok() {
+            let number = round.as_ref().map(|r| r.number);
+            let operation = async {
+                if let Some(r) = round {
+                    return enhanced::hybrid::run(
+                        r,
+                        host,
+                        transport_sink,
+                        socket_context,
+                        policies.as_ref(),
+                        stun.as_ref(),
+                    )
+                    .await;
+                }
+                let result = try_connect_to_remote(
+                    host,
+                    transport_sink,
+                    remote_mapped_addr,
+                    local_port,
+                    socket_context,
+                    transport,
+                    TcpHolePunchAdmission::Client,
+                    5,
+                )
+                .await;
+                if result.is_ok() {
                     Reason::Admitted
                 } else {
                     Reason::Failed
-                });
+                }
+            };
+            if let Some(attempt) = attempt {
+                let method = if number.is_some() {
+                    "tcp_symmetric"
+                } else {
+                    "tcp_simultaneous"
+                };
+                let outcome = attempt.track(method, number.unwrap_or(0), operation).await;
+                attempt.finish(outcome);
+            } else {
+                operation.await;
             }
         });
 
@@ -768,17 +786,28 @@ where
                 self.peer_source
                     .punches()
                     .attempt(dst_peer_id, self.transport.name(), "initiator");
-            let operation = self.do_punch_as_initiator(dst_peer_id,number);
-            tokio::pin!(operation);
-            let outcome = loop {
-                tokio::select! {
-                    biased;
-                    result = changes.changed() => {
-                        if result.is_err() || !self.peer_source.allow_punch(dst_peer_id, self.transport.name()) {
-                            return Ok(());
+            let outcome = {
+                let method = if number.is_some() {
+                    "tcp_symmetric"
+                } else {
+                    "tcp_simultaneous"
+                };
+                let operation = attempt.track(
+                    method,
+                    number.unwrap_or(0),
+                    self.do_punch_as_initiator(dst_peer_id, number),
+                );
+                tokio::pin!(operation);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = changes.changed() => {
+                            if result.is_err() || !self.peer_source.allow_punch(dst_peer_id, self.transport.name()) {
+                                return Ok(());
+                            }
                         }
+                        result = &mut operation => break result,
                     }
-                    result = &mut operation => break result,
                 }
             };
             match outcome {
@@ -848,9 +877,10 @@ where
             timeout_ms: 6000,
             ..Default::default()
         };
-        let offer=match &round {
-            Some(r)=>r.offer(local_port,local_mapped_addr,self.stun.as_ref())?,
-            None=>None,
+        super::diagnostics::stage("exchange_mapping");
+        let offer = match &round {
+            Some(r) => r.offer(local_port, local_mapped_addr, self.stun.as_ref())?,
+            None => None,
         };
         let req = TcpHolePunchRequest {
             tcp_step_v1:offer,
@@ -872,10 +902,20 @@ where
             }
         };
         let response = handle_rpc_result(response, dst_peer_id, &self.blacklist)?;
-        enhanced::check_fields(response.tcp_round_v1,response.tcp_step_v1)?;
-        anyhow::ensure!(response.tcp_round_v1==number,"peer did not acknowledge TCP round");
-        if number.is_some(){
-            anyhow::ensure!(response.listener_mapped_addr.as_ref().is_some_and(|a| a.port <= u16::MAX as u32),"invalid mapped port");
+        super::diagnostics::stage("dial");
+        enhanced::check_fields(response.tcp_round_v1, response.tcp_step_v1)?;
+        anyhow::ensure!(
+            response.tcp_round_v1 == number,
+            "peer did not acknowledge TCP round"
+        );
+        if number.is_some() {
+            anyhow::ensure!(
+                response
+                    .listener_mapped_addr
+                    .as_ref()
+                    .is_some_and(|a| a.port <= u16::MAX as u32),
+                "invalid mapped port"
+            );
         }
         let remote_mapped_addr = response
             .listener_mapped_addr
@@ -926,6 +966,7 @@ where
 
         let bind_addr =
             std::net::SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), local_port);
+        super::diagnostics::strategy("tcp_fallback_listener");
         let listener = self
             .host
             .bind_tcp(fallback_listener_options(
@@ -1176,7 +1217,7 @@ where
         }
     }
 
-    pub fn run(&self) {
+    pub(crate) fn start_responders(&self) {
         if self.entries.is_empty() {
             tracing::debug!("tcp and faketcp hole punch disabled by runtime configuration");
             return;
@@ -1195,6 +1236,11 @@ where
                         ));
                 }
             }
+        }
+    }
+
+    pub(crate) fn start_clients(&self) {
+        for entry in &self.entries {
             entry.client.start();
         }
     }

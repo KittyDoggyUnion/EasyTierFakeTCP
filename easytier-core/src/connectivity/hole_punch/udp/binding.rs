@@ -180,20 +180,28 @@ where
         }
     }
 
-    pub(crate) async fn start(&self) -> anyhow::Result<()> {
+    pub(crate) async fn start_responder(&self) {
         if self
             .peer_source
             .p2p_policy_flags()
             .disable_udp_hole_punching
         {
-            return Ok(());
+            return;
         }
 
         self.server.start().await;
         self.peer_source
             .register_rpc_service(UdpHolePunchRpcServer::new(Arc::downgrade(&self.server)));
-        self.client.run_as_client();
-        Ok(())
+    }
+
+    pub(crate) fn start_client(&self) {
+        if !self
+            .peer_source
+            .p2p_policy_flags()
+            .disable_udp_hole_punching
+        {
+            self.client.run_as_client();
+        }
     }
 
     pub(crate) async fn stop(&self) {

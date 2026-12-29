@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use super::super::diagnostics::{observe, stage, strategy};
 use guarden::defer;
 use quanta::Instant;
 use rand::Rng;
@@ -114,6 +115,7 @@ where
         ),
     )
     .await?;
+    stage("local_mapping");
     let resolved = runtime
         .resolve_udp_public_addr(local_socket.clone())
         .await?;
@@ -150,6 +152,7 @@ where
         }
     }));
 
+    stage("udp_handshake");
     // The session layer owns receive while connecting. A reachable listener can
     // reply to SYN's actual source even when the STUN candidate differs.
     for _ in 0..2 {
@@ -177,6 +180,13 @@ where
     }
 
     Ok(None)
+}
+
+fn candidate_hit() {
+    observe(|trace| {
+        trace.candidate_hits = trace.candidate_hits.saturating_add(1);
+        trace.stage = "udp_handshake".into();
+    });
 }
 
 async fn send_from_local<S>(
@@ -240,6 +250,7 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
         if validating.is_empty()
             && let Some(socket) = ready.take()
         {
+            stage("admission");
             validating.push(admission.admit(socket));
         }
         // Admission and an in-flight UDP handshake share the same two slots.
@@ -248,6 +259,7 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
             let Some(hit) = array.try_fetch_punched_socket(tid) else {
                 break;
             };
+            candidate_hit();
             // Only a validated transaction from the expected address may
             // refine its port. Cross-address changes still require the
             // existing session acknowledgement to the advertised endpoint.
@@ -389,6 +401,7 @@ where
             }));
         }
         let windows = predict_windows(&observations);
+        observe(|trace| trace.predicted_windows = windows.len() as u32);
         tracing::info!(
             ?dst_peer_id,
             ?windows,
@@ -401,6 +414,7 @@ where
         for socket in samples {
             array.add_new_socket(socket).await?;
         }
+        strategy("udp_predicted_window");
         self.punch_port_windows(admission, &array, remote, windows)
             .await
     }
@@ -578,6 +592,7 @@ where
                 continue;
             };
 
+            candidate_hit();
             match self
                 .runtime
                 .connect_with_socket(socket.socket.clone(), remote_mapped_addr)
@@ -629,6 +644,7 @@ where
         let remote_mapped_addr = resp.listener_mapped_addr;
 
         if self.try_direct_connect.load(Ordering::Relaxed) {
+            strategy("udp_direct_probe");
             let socket = self.runtime.bind_direct_connect_udp().await?;
             if let Ok(socket) = self
                 .runtime
@@ -653,6 +669,7 @@ where
             sink,
         };
         if !servers.is_empty() {
+            stage("sample_mappings");
             let attempt =
                 self.punch_predicted_ports(dst_peer_id, remote_mapped_addr, &servers, admission);
             match timeout(PORT_PREDICTION_TIMEOUT, attempt).await {
@@ -692,7 +709,10 @@ where
         let base_port_for_easy_sym = self.get_base_port_for_easy_sym(my_nat_info).await;
         udp_array.send_with_all(&packet, remote_mapped_addr).await?;
 
-        if self.punch_predictably.load(Ordering::Relaxed) && base_port_for_easy_sym.is_some() {
+        let regular =
+            self.punch_predictably.load(Ordering::Relaxed) && base_port_for_easy_sym.is_some();
+        if regular {
+            strategy("udp_regular");
             let signaling = self.signaling.clone();
             let punch_task = AbortOnDropHandle::new(tokio::spawn(
                 Self::remote_send_hole_punch_packet_predictable(
@@ -727,6 +747,13 @@ where
         }
 
         let signaling = self.signaling.clone();
+        // The regular and random sends share a transaction. A late reply
+        // cannot be distinguished from a random hit in that case.
+        strategy(if regular {
+            "udp_regular_or_random"
+        } else {
+            "udp_random"
+        });
         let punch_task =
             AbortOnDropHandle::new(tokio::spawn(Self::remote_send_hole_punch_packet_random(
                 signaling,
@@ -1049,6 +1076,7 @@ where
                 continue;
             };
 
+            candidate_hit();
             tracing::info!(
                 ?socket,
                 ?remote_mapped_addr,
@@ -1811,9 +1839,21 @@ mod tests {
                     }
                 }
             };
-            tokio::time::timeout(Duration::from_secs(7), test)
-                .await
-                .unwrap();
+            let attempt = sink.book.attempt(2, "udp", "initiator");
+            tokio::time::timeout(
+                Duration::from_secs(7),
+                attempt.track("udp_sym_to_cone", 2, test),
+            )
+            .await
+            .unwrap();
+            let trace = sink.book.snapshot(&[2]).remove(0).trace.unwrap();
+            assert_eq!(trace.admitted_strategy, "udp_random");
+            assert_eq!(trace.predicted_windows > 0, !legacy);
+            assert_eq!(
+                trace.strategies.iter().any(|s| s == "udp_predicted_window"),
+                !legacy
+            );
+            assert!(trace.candidate_hits > 0);
             assert_eq!(cursor, 42);
             assert_eq!(sink.attempts.load(Ordering::Relaxed), 1);
             assert_eq!(signaling.hard_requests.lock().await.len(), 1);
@@ -2036,6 +2076,7 @@ mod tests {
 
     #[derive(Default)]
     struct Admission {
+        book: super::super::super::diagnostics::PunchBook,
         attempts: AtomicUsize,
         reject: usize,
         accepted_port: AtomicUsize,
@@ -2061,6 +2102,7 @@ mod tests {
             }
             self.accepted_port
                 .store(url.port().unwrap() as usize, Ordering::Relaxed);
+            self.book.admitted(2, "udp", "mock-session");
             Ok(())
         }
 
@@ -2181,11 +2223,21 @@ mod tests {
                 ..Default::default()
             };
             let mut cursor = 17;
-            let result = client
-                .punch_and_admit(2, 1, &mut cursor, NatType::Symmetric.into(), &sink)
+            let attempt = sink.book.attempt(2, "udp", "initiator");
+            let result = attempt
+                .track(
+                    "udp_sym_to_cone",
+                    2,
+                    client.punch_and_admit(2, 1, &mut cursor, NatType::Symmetric.into(), &sink),
+                )
                 .await
                 .unwrap();
             assert!(matches!(result, SymPunchResult::Admitted));
+            let trace = sink.book.snapshot(&[2]).remove(0).trace.unwrap();
+            assert_eq!(trace.admitted_strategy, "udp_predicted_window");
+            assert_eq!(trace.predicted_windows, 1);
+            assert!(trace.candidate_hits > 0);
+            assert_eq!(trace.connection_id, "mock-session");
             assert_eq!(sink.attempts.load(Ordering::Relaxed), 1 + reject);
             assert!(signaling.hard_requests.lock().await.is_empty());
             assert_eq!(cursor, 17);

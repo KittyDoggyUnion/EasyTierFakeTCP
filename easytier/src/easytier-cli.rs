@@ -205,6 +205,8 @@ struct PeerArgs {
 
 #[derive(Subcommand, Debug)]
 enum PeerSubCommand {
+    /// Print recent per-peer punch diagnostics as JSON, including admission evidence
+    Diagnostics,
     /// List connected peers
     List,
     /// Show public IPv6 address information
@@ -2069,6 +2071,30 @@ impl<'a> CommandHandler<'a> {
             Box::pin(async move { handler.apply_connector_modify(&url, action).await })
         })
         .await
+    }
+
+    async fn handle_punch_diagnostics(&self) -> Result<(), Error> {
+        let results = self
+            .collect_instance_results(|handler| {
+                Box::pin(async move {
+                    let snapshot = handler.list_peers().await?;
+                    // ListPeer does not always populate my_info. Do not request
+                    // or serialize the node configuration, keys or addresses.
+                    let local_id = snapshot.my_info.map(|n| n.peer_id).or_else(|| {
+                        snapshot.peer_infos.iter()
+                            .flat_map(|peer| &peer.conns)
+                            .map(|conn| conn.my_peer_id)
+                            .find(|id| *id != 0)
+                    });
+                    Ok(serde_json::json!({
+                        "sampled_at_ms": snapshot.sampled_at_ms,
+                        "local_peer_id": local_id,
+                        "punch_diagnostics": snapshot.punch_diagnostics,
+                    }))
+                })
+            })
+            .await?;
+        self.print_json_results(results)
     }
 
     async fn handle_peer_list(&self) -> Result<(), Error> {
@@ -4009,6 +4035,7 @@ async fn main() -> Result<(), Error> {
 
     match cli.sub_command {
         SubCommand::Peer(peer_args) => match &peer_args.sub_command {
+            Some(PeerSubCommand::Diagnostics) => handler.handle_punch_diagnostics().await?,
             Some(PeerSubCommand::List) => {
                 handler.handle_peer_list().await?;
             }
