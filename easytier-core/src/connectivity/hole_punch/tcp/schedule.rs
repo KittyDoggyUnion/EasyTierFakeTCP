@@ -286,7 +286,12 @@ pub(super) fn select(
 pub(super) enum Order {
     Cross,
     Aligned,
+    // Same targets as Aligned. Distinguish the protected, previously
+    // measured-only path when choosing the next order.
+    Reused,
     Restore,
+    Reverse,
+    FarFirst,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,18 +300,23 @@ pub(super) struct Miss {
     steps: Steps,
     reason: Evidence,
     order: Order,
+    pass: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Plan {
     pub targets: [Option<SocketAddr>; 3],
     pub order: Option<Order>,
+    // Current campaign number in this chain. Only full silent attempts advance it.
+    pub pass: u8,
 }
 
 impl Miss {
     pub(super) fn after(sample: Sample, decision: Decision, plan: Plan) -> Option<Self> {
         let order = plan.order?;
-        if order == Order::Restore || plan.targets[2].is_none() {
+        // No new timer or retry is requested. At most three hints can be
+        // passed to the existing scheduler, even under continuous demand.
+        if !(1..=3).contains(&plan.pass) || plan.targets[2].is_none() {
             return None;
         }
         Some(Self {
@@ -314,27 +324,31 @@ impl Miss {
             steps: decision.agreed?,
             reason: decision.reason,
             order,
+            pass: plan.pass,
         })
     }
 
     // Three different targets plus the new STUN measurement can advance a
     // monotonic allocator by at most four steps without unrelated traffic.
-    // Reject a zero, backwards, fractional, or larger change. No wrapping.
+    // A repeated public endpoint on a different binding is provisional:
+    // no predicted destination is allowed on this first exchange. A
+    // backwards, fractional, or larger change is never admitted.
     fn distance(old: SocketAddr, now: SocketAddr, step: i16) -> Option<u8> {
         if !usable(now) || !usable(old) || old.ip() != now.ip() || step == 0 {
             return None;
         }
-        (1..=4).find(|&n| gap(old, now) == i32::from(n) * i32::from(step))
+        (0..=4).find(|&n| gap(old, now) == i32::from(n) * i32::from(step))
     }
 
     fn distances(self, first: Sample) -> Option<(u8, u8)> {
         if !first.valid() || first.bound == self.last.bound {
             return None;
         }
-        Some((
-            Self::distance(self.last.local, first.local, self.steps.local)?,
-            Self::distance(self.last.remote, first.remote, self.steps.remote)?,
-        ))
+        let a = Self::distance(self.last.local, first.local, self.steps.local)?;
+        let b = Self::distance(self.last.remote, first.remote, self.steps.remote)?;
+        // One side must have advanced. Both must demonstrate the same
+        // signed 1/2-step roles again before any backup can be used.
+        (a != 0 || b != 0).then_some((a, b))
     }
 
     /// Reuse the previously verified step only with a new, consistent pair
@@ -375,14 +389,35 @@ impl Miss {
         if decision.agreed != Some(self.steps) || decision.reason != self.reason {
             return None;
         }
-        // When the two allocators together advanced seven or eight steps
-        // out of eight, there is little evidence of reuse. A timing loss
-        // can make a correct crossed schedule go silent as well.
-        Some(if self.order == Order::Cross && a + b <= 6 {
-            Order::Aligned
-        } else {
-            Order::Restore
-        })
+        // Both peers normalize observations by the measured movement
+        // inside a campaign, independent of initiator and port direction.
+        let (one, two) = match self.reason {
+            Evidence::RemoteAdvanced => (a, b),
+            Evidence::RemoteMeasured => (b, a),
+            _ => return None,
+        };
+        use Order::*;
+        match (self.pass, self.order) {
+            // Keep the admitted sequence for nonzero advances, including
+            // the crossed recovery after a regular aligned miss.
+            (1, Cross) if one == 0 || two == 0 => Some(Reused),
+            (1, Cross) => Some(if one + two <= 6 { Aligned } else { Restore }),
+            (2, Aligned) => Some(Restore),
+            // When the old scheduler would already have stopped predicting,
+            // try +1 before +2 on both sides. An early +2 can consume the
+            // mapping a measured-only retry would have reused next.
+            (2, Restore | Reused) => Some(Aligned),
+            // One last revalidated opportunity. A 4/4 advance fits two
+            // allocators consuming every mapping. A 4/3 can fit a change
+            // on just one side. Both are hypotheses, not NAT types.
+            (3, Restore | Aligned) => Some(match (one, two) {
+                (4, 4) => FarFirst,
+                (4, 3) => Reverse,
+                (3, 4) if self.order == Aligned => Restore,
+                _ => Aligned,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -396,25 +431,39 @@ impl Decision {
         miss: Option<Miss>,
     ) -> Plan {
         let mut targets = self.targets(mode, sample, held);
-        let order = match (mode, held, self.reason, targets[2], previous) {
+        let (order, pass) = match (mode, held, self.reason, targets[2], previous) {
             (
                 Mode::Hybrid,
                 Some(true),
                 Evidence::RemoteAdvanced | Evidence::RemoteMeasured,
                 Some(_),
                 Some(first),
-            ) => Some(match miss {
-                None => Order::Cross,
-                Some(hint) => hint.next(first, self).unwrap_or(Order::Restore),
-            }),
-            _ => None,
+            ) => match miss {
+                None => (Some(Order::Cross), 1),
+                Some(hint) => match hint.next(first, self) {
+                    Some(next) => (Some(next), hint.pass + 1),
+                    // A rejected hint cannot start a fresh chain.
+                    None => (Some(Order::Restore), 0),
+                },
+            },
+            _ => (None, 0),
         };
-        // Only the two-step side changes its two backups. The one-step
-        // side uses [measured, +1, +2] in both schedules.
-        if order == Some(Order::Aligned) && self.reason == Evidence::RemoteMeasured {
+        // The crossed baseline already uses +1 then +2 on the one-step
+        // side and +2 then +1 on the other. Never touch the measured lane.
+        let flip = match order {
+            Some(Order::Reverse) => true,
+            Some(Order::FarFirst) => self.reason == Evidence::RemoteAdvanced,
+            Some(Order::Aligned | Order::Reused) => self.reason == Evidence::RemoteMeasured,
+            _ => false,
+        };
+        if flip {
             targets.swap(1, 2);
         }
-        Plan { targets, order }
+        Plan {
+            targets,
+            order,
+            pass,
+        }
     }
 }
 
@@ -929,7 +978,8 @@ mod tests {
                             }
                             assert_eq!(plan.targets, wanted);
                             assert_eq!(plan.targets[0], Some(b.remote));
-                            assert_eq!(Miss::after(b, now, plan).is_some(), align);
+                            assert_eq!(plan.pass, 2);
+                            assert!(Miss::after(b, now, plan).is_some());
                             for marker in [None, Some(false)] {
                                 let plain = now.plan(Mode::Hybrid, b, marker, Some(a), Some(miss));
                                 assert_eq!(plain.order, None);
@@ -950,8 +1000,8 @@ mod tests {
         let b = shifted(a, 3, -5, 1, 2);
         assert!(miss.offer(None, last.bound, a.local).is_none());
         assert!(miss.offer(None, 0, a.local).is_none());
+        assert_eq!(miss.offer(None, a.bound, last.local), Some(3));
         for local in [
-            last.local,
             project(last.local, -3).unwrap(),
             project(last.local, 4).unwrap(),
             project(last.local, 15).unwrap(),
@@ -1009,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn aligned_failure_restores_the_accepted_order_once_then_forgets() {
+    fn aligned_failure_restores_before_the_bounded_last_campaign() {
         let (last, _, b) = failure_pair(4, -2);
         let first = shifted(flip(last), -2, 4, 4, 2);
         let second = shifted(first, -2, 4, 2, 1);
@@ -1024,6 +1074,135 @@ mod tests {
         let plan = d.plan(Mode::Hybrid, last, Some(true), Some(next), Some(after));
         assert_eq!(plan.order, Some(Order::Restore));
         assert_eq!(plan.targets, d.targets(Mode::Hybrid, last, Some(true)));
-        assert!(Miss::after(last, d, plan).is_none());
+        assert_eq!(plan.pass, 3);
+        let hint = Miss::after(last, d, plan).unwrap();
+        let first = shifted(last, -2, 4, 4, 4);
+        let second = shifted(first, -2, 4, 2, 1);
+        let d = again(initial(first, -2, 4), second, Mode::Hybrid);
+        let plan = d.plan(Mode::Hybrid, second, Some(true), Some(first), Some(hint));
+        assert_eq!(plan.order, Some(Order::FarFirst));
+        assert_eq!(plan.pass, 4);
+        assert!(Miss::after(second, d, plan).is_none());
+    }
+
+    #[test]
+    fn both_roles_agree_on_late_backup_targets_and_forget_after_four() {
+        use Order::*;
+        for (d, e) in [(1, 1), (-1, -1), (8, -8), (-8, 8), (4, -2)] {
+            for (gaps, expected) in [
+                ([(2, 4), (4, 3), (3, 3)], [Aligned, Restore, Aligned]),
+                ([(2, 4), (4, 3), (4, 3)], [Aligned, Restore, Reverse]),
+                ([(2, 4), (4, 3), (4, 4)], [Aligned, Restore, FarFirst]),
+                ([(4, 4), (4, 3), (3, 4)], [Restore, Aligned, Restore]),
+                ([(4, 4), (4, 4), (4, 3)], [Restore, Aligned, Reverse]),
+                ([(4, 3), (3, 3), (4, 3)], [Restore, Aligned, Reverse]),
+                ([(4, 4), (4, 3), (4, 4)], [Restore, Aligned, FarFirst]),
+                ([(4, 3), (3, 4), (2, 4)], [Restore, Aligned, Aligned]),
+                ([(2, 0), (3, 4), (4, 4)], [Reused, Aligned, FarFirst]),
+                ([(0, 4), (4, 3), (3, 4)], [Reused, Aligned, Restore]),
+            ] {
+                let (mut s, a, b) = failure_pair(d, e);
+                let mut hints = [Some(a), Some(b)];
+                for (i, ((x, y), order)) in gaps.into_iter().zip(expected).enumerate() {
+                    let first = shifted(s, d, e, x, y);
+                    s = shifted(first, d, e, 1, 2);
+                    for (side, (p, q, u, v)) in [(first, s, d, e), (flip(first), flip(s), e, d)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let hint = hints[side].unwrap();
+                        assert_eq!(hint.offer(None, p.bound, p.local), Some(i32::from(u)));
+                        let old = initial(p, u, v);
+                        assert_eq!(hint.offer(Some(old), q.bound, q.local), Some(i32::from(u)));
+                        let decision = again(old, q, Mode::Hybrid);
+                        let plan = decision.plan(Mode::Hybrid, q, Some(true), Some(p), Some(hint));
+                        assert_eq!(plan.pass as usize, i + 2);
+                        assert_eq!(plan.order, Some(order));
+                        let far = match order {
+                            Aligned | Reused => false,
+                            Reverse => side == 0,
+                            FarFirst => true,
+                            Cross | Restore => side == 1,
+                        };
+                        let ord = if far { [0, 2, 1] } else { [0, 1, 2] };
+                        assert_eq!(plan.targets, ord.map(|n| project(q.remote, n * v)));
+                        hints[side] = Miss::after(q, decision, plan);
+                        assert_eq!(hints[side].is_some(), i < 2);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expired_or_inconsistent_late_observations_cannot_refresh_the_chain() {
+        let (last, mut hint, _) = failure_pair(4, -2);
+        hint.order = Order::Restore;
+        hint.pass = 3;
+        let a = shifted(last, 4, -2, 4, 3);
+        let b = shifted(a, 4, -2, 1, 2);
+        let d = again(initial(a, 4, -2), b, Mode::Hybrid);
+        for bad in [
+            last,
+            shifted(last, 4, -2, 0, 0),
+            shifted(last, 4, -2, 4, 5),
+            shifted(last, 4, -2, -1, 4),
+            Sample {
+                remote: ep(3, a.remote.port()),
+                ..a
+            },
+        ] {
+            assert!(hint.next(bad, d).is_none());
+            assert!(
+                hint.offer(Some(initial(bad, 4, -2)), b.bound, b.local)
+                    .is_none()
+            );
+            let p = d.plan(Mode::Hybrid, b, Some(true), Some(bad), Some(hint));
+            assert!(Miss::after(b, d, p).is_none());
+            assert_eq!(p.targets, d.targets(Mode::Hybrid, b, Some(true)));
+        }
+        let mut expired = initial(a, 4, -2);
+        expired.age = Duration::from_secs(25);
+        assert!(hint.offer(Some(expired), b.bound, b.local).is_none());
+        let changed = shifted(a, 4, -2, 2, 1);
+        assert!(
+            hint.offer(Some(initial(a, 4, -2)), changed.bound, changed.local)
+                .is_none()
+        );
+        for held in [None, Some(false)] {
+            let p = d.plan(Mode::Hybrid, b, held, Some(a), Some(hint));
+            assert!(p.order.is_none());
+            assert_eq!(p.pass, 0);
+            assert!(Miss::after(b, d, p).is_none());
+        }
+    }
+
+    #[test]
+    fn a_repeated_endpoint_is_only_a_provisional_offer() {
+        for d in (-8..=8).filter(|x| *x != 0) {
+            for e in (-8..=8).filter(|x| *x != 0) {
+                let (last, a, b) = failure_pair(d, e);
+                for (x, y) in [(0, 0), (0, 1), (1, 0), (0, 4), (4, 0)] {
+                    let first = shifted(last, d, e, x, y);
+                    let second = shifted(first, d, e, 1, 2);
+                    for (hint, s, t, dx, dy) in [
+                        (a, first, second, d, e),
+                        (b, flip(first), flip(second), e, d),
+                    ] {
+                        assert_eq!(hint.offer(None, s.bound, s.local), Some(i32::from(dx)));
+                        let info = initial(s, dx, dy);
+                        let offer = hint.offer(Some(info), t.bound, t.local);
+                        if x + y == 0 {
+                            assert!(offer.is_none());
+                        } else {
+                            assert_eq!(offer, Some(i32::from(dx)));
+                        }
+                        // Missing movement within the new campaign still withdraws the offer.
+                        assert!(hint.offer(Some(info), t.bound, s.local).is_none());
+                        assert!(hint.offer(Some(info), s.bound, t.local).is_none());
+                    }
+                }
+            }
+        }
     }
 }

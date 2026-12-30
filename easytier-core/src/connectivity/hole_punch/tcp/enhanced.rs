@@ -854,12 +854,15 @@ mod sequence_tests {
             (Role::Responder, Role::Initiator) => (&mut r, &mut l, y, x, v, u, b, a),
             _ => panic!("the test must have exactly one initiator"),
         };
-        let step = client.offer(51000 + x, u, &local.probes).unwrap();
+        // A rebinding may return the same public port. Use distinct
+        // local ranges for the first and second binding in this fixture.
+        let slot = if n == 1 { 2000 } else { 0 };
+        let step = client.offer(51000 + slot + x, u, &local.probes).unwrap();
         let response = server
-            .exchange(52000 + y, v, u, None, step, &peer.probes)
+            .exchange(52000 + slot + y, v, u, None, step, &peer.probes)
             .unwrap();
         client
-            .exchange(51000 + x, u, v, Some(step), response, &local.probes)
+            .exchange(51000 + slot + x, u, v, Some(step), response, &local.probes)
             .unwrap();
         let (u, v) = if a.role == Role::Initiator {
             (u, v)
@@ -894,7 +897,7 @@ mod sequence_tests {
     }
 
     #[tokio::test]
-    async fn paired_miss_aligns_then_crosses_once_with_no_self_scheduling() {
+    async fn paired_miss_aligns_restores_and_expires_without_self_scheduling() {
         for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
             let (a, b) = primed(proto).await;
             let (l, r) = retry(&a, &b, 6, 9).await;
@@ -905,9 +908,14 @@ mod sequence_tests {
             let (l, r) = retry(&a, &b, 9, 15).await;
             assert_eq!(r.plan().unwrap().order, Some(Order::Restore));
             assert_eq!(r.plan().unwrap().targets[1], Some(a.probes.addr(12)));
+            a.finish_miss(l, true);
+            b.finish_miss(r, true);
+            let (l, r) = retry(&a, &b, 12, 21).await;
+            assert_eq!(l.plan().unwrap().order, Some(Order::Aligned));
+            assert_eq!(r.plan().unwrap().pass, 4);
             a.finish_miss(l, false);
             b.finish_miss(r, false);
-            let (l, r) = retry(&a, &b, 12, 21).await;
+            let (l, r) = retry(&a, &b, 15, 27).await;
             assert_eq!(l.plan().unwrap().targets[1], None);
             assert_eq!(r.plan().unwrap().targets[1], None);
             a.finish_miss(l, false);
@@ -1006,5 +1014,110 @@ mod sequence_tests {
         );
         drop(r);
         b.change(|s| assert!(s.memory.is_none() && s.retry.is_none() && !s.running));
+    }
+
+    #[tokio::test]
+    async fn late_orders_are_bilateral_bounded_and_do_not_depend_on_initiator() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            for reverse in [false, true] {
+                for (gaps, expected) in [
+                    (
+                        [(2, 4), (4, 3), (3, 3)],
+                        [Order::Aligned, Order::Restore, Order::Aligned],
+                    ),
+                    (
+                        [(2, 4), (4, 3), (4, 3)],
+                        [Order::Aligned, Order::Restore, Order::Reverse],
+                    ),
+                    (
+                        [(2, 4), (4, 3), (4, 4)],
+                        [Order::Aligned, Order::Restore, Order::FarFirst],
+                    ),
+                    (
+                        [(4, 4), (4, 4), (3, 4)],
+                        [Order::Restore, Order::Aligned, Order::Restore],
+                    ),
+                ] {
+                    let mut a = Side::new(1, proto);
+                    let mut b = Side::new(2, proto);
+                    if reverse {
+                        std::mem::swap(&mut a.role, &mut b.role);
+                    }
+                    let (l, r) = retry(&a, &b, 3, 3).await;
+                    a.finish_miss(l, true);
+                    b.finish_miss(r, true);
+                    let (mut x, mut y) = (4, 5);
+                    for (pass, ((u, v), order)) in gaps.into_iter().zip(expected).enumerate() {
+                        let (l, r) = retry(&a, &b, x + u, y + v).await;
+                        for round in [&l, &r] {
+                            let p = round.plan().unwrap();
+                            assert_eq!(p.order, Some(order));
+                            assert_eq!(p.pass as usize, pass + 2);
+                            assert_eq!(p.targets.iter().flatten().count(), 3);
+                        }
+                        a.finish_miss(l, pass < 2);
+                        b.finish_miss(r, pass < 2);
+                        x += u + 1;
+                        y += v + 2;
+                    }
+                    let (l, r) = retry(&a, &b, x + 3, y + 3).await;
+                    for round in [&l, &r] {
+                        let p = round.plan().unwrap();
+                        assert_eq!(p.targets[1..], [None, None]);
+                        assert_eq!(p.pass, 0);
+                    }
+                    a.finish_miss(l, false);
+                    b.finish_miss(r, false);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_missing_peer_hint_or_reclassification_returns_to_measurements() {
+        for fail in 0..6 {
+            let (mut a, mut b) = primed(TcpPunchTransport::FakeTcp).await;
+            for (x, y) in [(6, 9), (11, 14)] {
+                let (l, r) = retry(&a, &b, x, y).await;
+                a.finish_miss(l, true);
+                b.finish_miss(r, true);
+            }
+            match fail {
+                0 => b.change(|s| s.memory = None),
+                1 => a.elapsed(25),
+                2 => b.probes.stamp += 1,
+                3 => std::mem::swap(&mut a.role, &mut b.role),
+                4 => {
+                    a.revision.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => a.change(|s| s.memory = None),
+            }
+            let (l, r) = retry(&a, &b, 15, 19).await;
+            for round in [&l, &r] {
+                assert!(round.miss.is_none());
+                assert_eq!(round.plan().unwrap().targets[1..], [None, None]);
+            }
+            a.finish_miss(l, false);
+            b.finish_miss(r, false);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stationary_anchor_needs_a_moving_partner_and_two_fresh_measurements() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            for (left, right, permitted) in
+                [(0, 0, false), (0, 1, true), (2, 0, true), (0, 5, false)]
+            {
+                let (a, b) = primed(proto).await;
+                let (l, r) = retry(&a, &b, 4 + left, 5 + right).await;
+                for round in [&l, &r] {
+                    let p = round.plan().unwrap();
+                    assert_eq!(p.order, permitted.then_some(Order::Reused));
+                    assert_eq!(p.targets[1].is_some(), permitted);
+                }
+                a.finish_miss(l, permitted);
+                b.finish_miss(r, permitted);
+            }
+        }
     }
 }
