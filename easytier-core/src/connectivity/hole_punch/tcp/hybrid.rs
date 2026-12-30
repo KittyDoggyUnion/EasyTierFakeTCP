@@ -6,8 +6,10 @@ use crate::connectivity::hole_punch::diagnostics::PunchPolicy;
 use std::{future::Future, sync::atomic::AtomicU8};
 
 const STAGGER: Duration = Duration::from_millis(240);
+// Only the coordinated, one-sided recovery needs a live second socket
+// while the partner reuses an expired slot. The dial timeout is unchanged.
+const CROSS_STAGGER: Duration = Duration::from_millis(600);
 const DIAL: Duration = Duration::from_secs(3);
-
 
 type Outcome<T> = anyhow::Result<Option<(usize, T)>>;
 
@@ -15,12 +17,19 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
     mode: Mode,
     extra: [bool; 2],
     progress: &AtomicU8,
+    replace: Option<&AtomicU8>,
     protocol: TcpPunchTransport,
     start: impl Fn(usize) -> F,
 ) -> Outcome<T> {
     if !extra[0] {
         return start(0).await;
     }
+    let stagger = if replace.is_some() {
+        CROSS_STAGGER
+    } else {
+        STAGGER
+    };
+    let mut last = extra[1];
     let pair = async {
         let first = start(0);
         tokio::pin!(first);
@@ -36,7 +45,7 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
                 Some(hit) => Ok(Some(hit)),
                 None => start(1).await,
             },
-            _ = tokio::time::sleep(STAGGER) => {}
+            _ = tokio::time::sleep(stagger) => {}
         }
         // Do not start another connection if the driver has already seen
         // an OS connection or if its receive path has not become ready.
@@ -65,7 +74,36 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
             biased;
             a = &mut first => match a? {
                 Some(hit) => Ok(Some(hit)),
-                None => other.await,
+                None => {
+                    // Slot zero has actually timed out without contact.
+                    // Give slot one its normal priority, then fill only the
+                    // freed slot. No extra dial on cancellation or contact.
+                    let Some(progress) = replace.filter(|_| last) else {
+                        return other.await;
+                    };
+                    tokio::select! {
+                        biased;
+                        done = &mut other => return done,
+                        _ = std::future::ready(()) => {}
+                    }
+                    if !empty_dial(protocol, progress.load(Ordering::Relaxed)) {
+                        return other.await;
+                    }
+                    last = false;
+                    let reserve = start(2);
+                    tokio::pin!(reserve);
+                    tokio::select! {
+                        biased;
+                        b = &mut other => match b? {
+                            Some(hit) => Ok(Some(hit)),
+                            None => reserve.await,
+                        },
+                        c = &mut reserve => match c? {
+                            Some(hit) => Ok(Some(hit)),
+                            None => other.await,
+                        }
+                    }
+                }
             },
             b = &mut other => match b? {
                 Some(hit) => Ok(Some(hit)),
@@ -74,7 +112,7 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
         }
     }
     .await?;
-    if pair.is_none() && extra[1] {
+    if pair.is_none() && last {
         start(2).await
     } else {
         Ok(pair)
@@ -102,6 +140,24 @@ impl Drop for Scope<'_> {
             self.progress.load(Ordering::Relaxed)
         );
     }
+}
+
+// The native Windows adapter defaults to TCP address reuse off. On a
+// negotiated parallel retry, all dials need the same measured source port.
+// Set reuse on slot zero as well: setting it only on replicas is too late.
+// Leave non-negotiated clients, listeners and ordinary dials untouched.
+#[cfg(target_os = "windows")]
+fn windows_parallel_bind(
+    mut options: TcpConnectOptions,
+    number: u32,
+    mode: Mode,
+    confirmed: Option<bool>,
+    backup: bool,
+) -> TcpConnectOptions {
+    if number == 2 && mode == Mode::Hybrid && confirmed.is_some() && backup {
+        options.bind = options.bind.with_reuse_addr(true);
+    }
+    options
 }
 
 async fn one<H: TcpHolePunchHost>(
@@ -158,6 +214,15 @@ async fn one<H: TcpHolePunchHost>(
                 .with_local_addr(Some(bind))
                 .with_only_v6(true),
         );
+    #[cfg(target_os = "windows")]
+    let options = windows_parallel_bind(
+        options,
+        r.number,
+        r.mode,
+        r.held,
+        r.exchange
+            .is_some_and(|(s, plan)| plan.targets(r.mode, s, r.held)[1].is_some()),
+    );
     let pending = host.connect_tcp(options);
     let state = ACTIVE.with(|(expected, _, copy)| (*expected, progress.clone(), copy.clone()));
     let result = crate::foundation::time::timeout(DIAL, ACTIVE.scope(state, pending)).await;
@@ -211,24 +276,33 @@ async fn conduct<H: TcpHolePunchHost>(
             && r.current.map(|x| x.0) == Some(sample),
         "changed paired decision"
     );
-    let [second, last] = decision.alternatives(r.mode, sample);
+    let aims = decision.targets(r.mode, sample, r.held);
+    let [_, second, last] = aims;
     anyhow::ensure!(
         r.number == 2 || (second.is_none() && last.is_none()),
         "illegal first-round competition"
     );
-    let aims = [Some(decision.target), second, last];
+    let staggered = r.held == Some(true)
+        && last.is_some()
+        && matches!(
+            decision.reason,
+            trial::Evidence::RemoteAdvanced | trial::Evidence::RemoteMeasured
+        );
+    tracing::debug!(round = r.number, held = ?r.held, staggered, measured_first = aims[0] == Some(sample.remote), "bc_pair");
+    let backup = Arc::new(AtomicU8::new(0));
     let protocol = r.session.protocol;
     let first = Arc::new(AtomicU8::new(0));
     let winner = compete(
         r.mode,
         [second.is_some(), last.is_some()],
         &first,
+        staggered.then_some(backup.as_ref()),
         protocol,
         |slot| {
-            let state = if slot == 0 {
-                first.clone()
-            } else {
-                Arc::new(AtomicU8::new(0))
+            let state = match slot {
+                0 => first.clone(),
+                1 => backup.clone(),
+                _ => Arc::new(AtomicU8::new(0)),
             };
             one(
                 r,
@@ -260,7 +334,10 @@ async fn conduct<H: TcpHolePunchHost>(
         chosen
     );
     r.check_socket(&socket, "connect", Some(chosen))?;
-    anyhow::ensure!(r.session.peers.paired(r.peer, protocol, r.role).await?, "TCP eligibility changed before admission");
+    anyhow::ensure!(
+        r.session.peers.paired(r.peer, protocol, r.role).await?,
+        "TCP eligibility changed before admission"
+    );
     let side = if r.role == Role::Initiator {
         TcpHolePunchAdmission::Server
     } else {
@@ -328,7 +405,7 @@ mod tests {
         let started = AtomicUsize::new(0);
         let first = AtomicU8::new(status);
         let now = TestInstant::now();
-        let result = compete(mode, [true, true], &first, transport, |k| {
+        let result = compete(mode, [true, true], &first, None, transport, |k| {
             let started = &started;
             let active = &active;
             let peak = &peak;
@@ -418,6 +495,7 @@ mod tests {
                 Mode::Hybrid,
                 [true, true],
                 &progress,
+                None,
                 TcpPunchTransport::Tcp,
                 |_| async {
                     open.fetch_add(1, Ordering::Relaxed);
@@ -454,6 +532,7 @@ mod tests {
                 Mode::Hybrid,
                 [true, true],
                 &first,
+                None,
                 TcpPunchTransport::FakeTcp,
                 |slot| {
                     let state = &first;
@@ -488,6 +567,253 @@ mod tests {
             } else {
                 assert_eq!(outcome.unwrap(), Some((1, 1)));
             }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_silence_keep_the_live_backup_while_replacing_one_slot() {
+        for protocol in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let empty = u8::from(protocol == TcpPunchTransport::FakeTcp);
+            for (winner, delay) in [(0, 50), (1, 400), (1, 2810), (2, 70), (3, 0)] {
+                let first = AtomicU8::new(empty);
+                let second = AtomicU8::new(empty);
+                let active = AtomicUsize::new(0);
+                let peak = AtomicUsize::new(0);
+                let starts = Mutex::new(Vec::new());
+                let now = TestInstant::now();
+                let result = compete(
+                    Mode::Hybrid,
+                    [true, true],
+                    &first,
+                    Some(&second),
+                    protocol,
+                    |slot| {
+                        let starts = &starts;
+                        let active = &active;
+                        let peak = &peak;
+                        async move {
+                            let live = active.fetch_add(1, Ordering::Relaxed) + 1;
+                            let _active = Active(active);
+                            peak.fetch_max(live, Ordering::Relaxed);
+                            starts.lock().unwrap().push((slot, now.elapsed()));
+                            if slot == 2 {
+                                assert_eq!(live, 2);
+                                assert!(
+                                    now.elapsed() >= DIAL && now.elapsed() < DIAL + CROSS_STAGGER
+                                );
+                            }
+                            if winner == slot {
+                                sleep(Duration::from_millis(delay)).await;
+                                Ok(Some((slot, slot)))
+                            } else {
+                                sleep(DIAL).await;
+                                Ok(None)
+                            }
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(result.map(|(s, _)| s), (winner < 3).then_some(winner));
+                assert!(peak.load(Ordering::Relaxed) <= 2);
+                assert_eq!(active.load(Ordering::Relaxed), 0);
+                let count = if winner == 0 {
+                    1
+                } else if winner == 1 && delay < 2000 {
+                    2
+                } else {
+                    3
+                };
+                let starts = starts.into_inner().unwrap();
+                assert_eq!(
+                    starts.iter().map(|x| x.0).collect::<Vec<_>>(),
+                    (0..count).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_replacement_if_capture_or_identity_has_not_cleared_the_attempt() {
+        for state in [0, 1, 2] {
+            let first = AtomicU8::new(1);
+            let second = AtomicU8::new(state);
+            let starts = AtomicUsize::new(0);
+            let result = compete::<(), _>(
+                Mode::Hybrid,
+                [true, true],
+                &first,
+                Some(&second),
+                TcpPunchTransport::FakeTcp,
+                |slot| {
+                    let starts = &starts;
+                    async move {
+                        starts.fetch_add(1, Ordering::Relaxed);
+                        match slot {
+                            0 => {
+                                sleep(DIAL).await;
+                                Ok(None)
+                            }
+                            1 => {
+                                sleep(if state == 1 {
+                                    DIAL - CROSS_STAGGER
+                                } else {
+                                    DIAL
+                                })
+                                .await;
+                                anyhow::bail!("terminal contact or capture error")
+                            }
+                            _ => panic!("replacement after existing contact or driver failure"),
+                        }
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(starts.load(Ordering::Relaxed), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_replacement_cannot_escape_its_round() {
+        let first = AtomicU8::new(0);
+        let second = AtomicU8::new(0);
+        let starts = AtomicUsize::new(0);
+        let active = AtomicUsize::new(0);
+        let race = compete::<(), _>(
+            Mode::Hybrid,
+            [true, true],
+            &first,
+            Some(&second),
+            TcpPunchTransport::Tcp,
+            |slot| {
+                let active = &active;
+                let started = &starts;
+                async move {
+                    assert!(active.fetch_add(1, Ordering::Relaxed) < 2);
+                    let _active = Active(active);
+                    started.fetch_add(1, Ordering::Relaxed);
+                    if slot == 0 {
+                        sleep(DIAL).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(None)
+                }
+            },
+        );
+        assert!(
+            tokio::time::timeout(DIAL + Duration::from_millis(100), race)
+                .await
+                .is_err()
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 3);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_asymmetric_held_pairs_delay_the_second_lane() {
+        let first = AtomicU8::new(0);
+        let second = AtomicU8::new(0);
+        for cross in [false, true] {
+            let start = TestInstant::now();
+            let winner = compete(
+                Mode::Hybrid,
+                [true, true],
+                &first,
+                cross.then_some(&second),
+                TcpPunchTransport::Tcp,
+                |slot| async move {
+                    if slot == 0 {
+                        sleep(DIAL).await;
+                        return Ok(None);
+                    }
+                    assert_eq!(slot, 1);
+                    let expected = if cross { CROSS_STAGGER } else { STAGGER };
+                    assert!(
+                        (expected..expected + Duration::from_millis(3)).contains(&start.elapsed())
+                    );
+                    Ok(Some((slot, ())))
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(winner, Some((1, ())));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_reuse_is_scoped_to_negotiated_parallel_second_round() {
+        for protocol in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let local = bind_addr_for_port(41122, false);
+            let target = SocketAddr::from(([127, 0, 0, 1], 41888));
+            let opt = TcpConnectOptions::hole_punch(target, Some(local))
+                .with_purpose(protocol.connect_purpose());
+            for number in [1, 2] {
+                for mode in [Mode::Hybrid, Mode::Serial] {
+                    for marker in [None, Some(false), Some(true)] {
+                        for backup in [false, true] {
+                            let mut wanted = opt.clone();
+                            if (number, mode, backup) == (2, Mode::Hybrid, true) && marker.is_some()
+                            {
+                                wanted.bind.reuse_addr = Some(true);
+                            }
+                            assert_eq!(
+                                windows_parallel_bind(opt.clone(), number, mode, marker, backup),
+                                wanted
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_two_live_destinations_and_replacement_share_the_measured_source() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpSocket};
+        for protocol in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let check = async {
+                let mut shared = 0;
+                let mut live = Vec::new();
+                for slot in 0..3u8 {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let target = listener.local_addr().unwrap();
+                    let opt = TcpConnectOptions::hole_punch(
+                        target,
+                        Some(bind_addr_for_port(shared, false)),
+                    )
+                    .with_purpose(protocol.connect_purpose());
+                    let opt = windows_parallel_bind(opt, 2, Mode::Hybrid, Some(true), true);
+                    let sock = TcpSocket::new_v4().unwrap();
+                    sock.set_reuseaddr(opt.bind.reuse_addr.unwrap_or(false))
+                        .unwrap();
+                    sock.bind(opt.bind.local_addr.unwrap()).unwrap();
+                    if shared == 0 {
+                        shared = sock.local_addr().unwrap().port();
+                    }
+                    let stream = sock.connect(target).await.unwrap();
+                    let (peer, addr) = listener.accept().await.unwrap();
+                    assert_eq!(addr.port(), shared);
+                    live.push((slot, listener, stream, peer));
+                    assert!(live.len() <= 2);
+                    for (index, _, tx, rx) in &mut live {
+                        tx.write_u8(*index).await.unwrap();
+                        assert_eq!(rx.read_u8().await.unwrap(), *index);
+                        rx.write_u8(slot).await.unwrap();
+                        assert_eq!(tx.read_u8().await.unwrap(), slot);
+                    }
+                    if slot == 1 {
+                        drop(live.remove(0));
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), check)
+                .await
+                .unwrap();
         }
     }
 }

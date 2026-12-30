@@ -89,6 +89,40 @@ where
     async fn get_udp_port_mapping_with_socket(&self, socket: Arc<S>) -> anyhow::Result<SocketAddr>;
 }
 
+// A pattern is evidence, not a destination. The first dial always uses a
+// freshly measured address. A step must continue exactly through the new
+// binding and be agreed by both peers before a silent retry can project it.
+const TCP_RECHECK_SECS: u64 = 600;
+const TCP_RECENT_SECS: i64 = 24;
+
+pub(crate) fn revalidated_tcp_history(observed_at: i64) -> bool {
+    unix_timestamp().saturating_sub(observed_at) > TCP_RECENT_SECS
+}
+
+fn tcp_step_evidence(
+    observed_at: i64,
+    now: i64,
+    mappings: [SocketAddr; 3],
+) -> Option<(i64, [SocketAddr; 3])> {
+    let age = now.checked_sub(observed_at)?;
+    if observed_at <= 0 || !(0..=TCP_RECHECK_SECS as i64).contains(&age) {
+        return None;
+    }
+    if age > TCP_RECENT_SECS {
+        let [a, b, c] = mappings;
+        let delta = i32::from(b.port()) - i32::from(a.port());
+        if !a.is_ipv4()
+            || a.ip() != b.ip()
+            || b.ip() != c.ip()
+            || !matches!(delta, -8..=-1 | 1..=8)
+            || i32::from(c.port()) - i32::from(b.port()) != delta
+        {
+            return None;
+        }
+    }
+    Some((observed_at, mappings))
+}
+
 // Keep the result used by the scheduler and its display metadata under one
 // lock. A failed request preserves the result, whereas a completed Unknown
 // still replaces it, as before. Only the display retains a known classification.
@@ -415,7 +449,7 @@ where
                     *nat_test_time.write().unwrap() = now;
                     let nat_type = sample.nat_type();
                     if nat_type != NatType::Unknown {
-                        sleep_sec = 600;
+                        sleep_sec = TCP_RECHECK_SECS;
                     }
                 }
                 tcp_nat_test_result.write().unwrap().record(result, now);
@@ -514,10 +548,7 @@ where
 
         let guard = self.tcp_nat_test_result.read().unwrap();
         let when = guard.status.observed_at;
-        if guard.status.state() != State::Success
-            || guard.status.last_success_at != when
-            || !(0..=24).contains(&unix_timestamp().checked_sub(when)?)
-        {
+        if guard.status.state() != State::Success || guard.status.last_success_at != when {
             return None;
         }
         let [a, b, c] = guard.result.as_ref()?.stun_resps.as_slice() else {
@@ -533,14 +564,15 @@ where
                 return None;
             }
         }
-        Some((
+        tcp_step_evidence(
             when,
+            unix_timestamp(),
             [
                 a.mapped_socket_addr?,
                 b.mapped_socket_addr?,
                 c.mapped_socket_addr?,
             ],
-        ))
+        )
     }
 
     fn udp_prediction_egresses(&self, observed_at: i64) -> Vec<Ipv4Addr> {
@@ -1134,5 +1166,29 @@ mod tests {
             binds[0].context.netns.as_ref().map(|netns| netns.token()),
             Some("instance-a")
         );
+    }
+
+    #[test]
+    fn held_tcp_evidence_is_bounded_and_rejects_mixed_patterns() {
+        let addr = |i, p| SocketAddr::from(([198, 18, i, 2], p));
+        let steady = [addr(1, 20006), addr(1, 20003), addr(1, 20000)];
+        for age in [0, 24, 25, 120, 599, 600] {
+            assert_eq!(
+                tcp_step_evidence(1000, 1000 + age, steady),
+                Some((1000, steady))
+            );
+        }
+        for age in [-1, 601, 1000] {
+            assert!(tcp_step_evidence(1000, 1000 + age, steady).is_none());
+        }
+        assert!(tcp_step_evidence(0, 0, steady).is_none());
+        for invalid in [
+            [addr(1, 20000), addr(1, 20003), addr(2, 20006)],
+            [addr(1, 20000), addr(1, 20003), addr(1, 20005)],
+            [addr(1, 20000), addr(1, 20009), addr(1, 20018)],
+            [addr(1, 20000); 3],
+        ] {
+            assert!(tcp_step_evidence(1000, 1025, invalid).is_none());
+        }
     }
 }

@@ -50,6 +50,66 @@ impl Decision {
         let Some(two) = pair(2) else { return none };
         [Some(two), if mode == Mode::RaceOnly { None } else { one }]
     }
+    /// A one-sided step can be consumed by changing the destination.
+    /// Keep the first dial that the unextended pair would have made.
+    /// None means no bilateral support for a coordinated reserve.
+    pub(super) fn targets(
+        self,
+        mode: Mode,
+        s: Sample,
+        held: Option<bool>,
+    ) -> [Option<SocketAddr>; 3] {
+        let [second, last] = self.alternatives(mode, s);
+        let original = [Some(self.target), second, last];
+        let (Mode::Hybrid, Some(held), Some(steps)) = (mode, held, self.agreed) else {
+            return original;
+        };
+        if !s.valid() {
+            return original;
+        }
+        // When changing the destination consumes a new mapping, two
+        // partners searching in lockstep can stay one stride apart. Keep
+        // the measured first choice and use opposite orders for the two
+        // remaining slots. Both directions must fit the existing range.
+        if held
+            && project(s.local, 2 * steps.local).is_some()
+            && let Some(two) = project(s.remote, 2 * steps.remote)
+            && let Some(one) = project(s.remote, steps.remote)
+        {
+            match self.reason {
+                Evidence::RemoteAdvanced if self.target == one => {
+                    return [Some(s.remote), Some(one), Some(two)];
+                }
+                Evidence::RemoteMeasured if self.target == s.remote => {
+                    return [Some(s.remote), Some(two), Some(one)];
+                }
+                _ => {}
+            }
+        }
+        match self.reason {
+            Evidence::RemoteAdvanced
+                if project(s.remote, steps.remote) == Some(self.target)
+                    && self.target != s.remote =>
+            {
+                // With an older pattern, the measured port would have been
+                // tried first. Otherwise preserve the live prediction.
+                let measured = Some(s.remote);
+                let projected = Some(self.target);
+                if held {
+                    [measured, projected, None]
+                } else {
+                    [projected, measured, None]
+                }
+            }
+            Evidence::RemoteMeasured if self.target == s.remote => {
+                // The partner may spend another mapping by switching ports.
+                // Keep the original socket open while covering that shift.
+                [Some(self.target), project(s.remote, steps.remote), None]
+            }
+            _ => original,
+        }
+    }
+
     pub fn reply(self) -> Option<i32> {
         self.agreed.map(|s| i32::from(s.local))
     }
@@ -110,6 +170,15 @@ pub(super) fn offer_for(
         return None;
     }
     if let Some(prev) = old {
+        // A two-step side may need its next mapping. If projecting it
+        // would leave the permitted range, withdraw our offer before the
+        // exchange so both sides can still dial the actual observation.
+        if mode == Mode::Hybrid
+            && movement(first, local, step) == Some(2)
+            && project(local, step).is_none()
+        {
+            return None;
+        }
         if !prev.sample.valid()
             || prev.sample.bound == bound
             || !fresh(mode, prev.age)
@@ -535,5 +604,140 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn retained_pattern_requires_a_fresh_continuation_and_two_live_anchors() {
+        let first = mk(41000, 35000, 40561);
+        let old = past(first.local, -3);
+        let step = |s: Sample, prior| offer_for(Mode::Hybrid, Some(old), prior, s.bound, s.local);
+        assert_eq!(step(first, None), Some(-3));
+        for changed in [ep(2, 41000), ep(1, 40999), ep(1, 41003), ep(1, 40997)] {
+            assert_eq!(
+                step(
+                    Sample {
+                        local: changed,
+                        ..first
+                    },
+                    None
+                ),
+                None
+            );
+        }
+        let agreed = select(Mode::Hybrid, None, first, Some(-3), Some(2)).unwrap();
+        assert_eq!(agreed.target, first.remote);
+        assert_eq!(agreed.alternatives(Mode::Hybrid, first), [None, None]);
+        let mut prior = Prior {
+            sample: first,
+            age: Duration::from_secs(4),
+            agreed: agreed.agreed,
+        };
+        let retry = shifted(first, -3, 2, 2, 2);
+        assert_eq!(step(retry, Some(prior)), Some(-3));
+        let silent = select(Mode::Hybrid, Some(prior), retry, Some(-3), None).unwrap();
+        assert_eq!(silent.target, retry.remote);
+        assert_eq!(silent.alternatives(Mode::Hybrid, retry), [None, None]);
+        assert_eq!(step(shifted(first, -3, 2, 3, 2), Some(prior)), None);
+        prior.age = Duration::from_secs(25);
+        assert_eq!(step(retry, Some(prior)), None);
+    }
+
+    #[test]
+    fn preserve_the_first_tuple_before_any_destination_change() {
+        let a = mk(32123, 44117, 50123);
+        for d in (-8..=8).filter(|k| *k != 0) {
+            for e in (-8..=8).filter(|k| *k != 0) {
+                let p = initial(a, d, e);
+                let first = select(Mode::Hybrid, None, a, Some(d.into()), Some(e.into())).unwrap();
+                assert_eq!(
+                    first.targets(Mode::Hybrid, a, Some(true)),
+                    [Some(a.remote), None, None]
+                );
+                for here in 1..=2 {
+                    for there in 1..=2 {
+                        let b = shifted(a, d, e, here, there);
+                        let ready = again(p, b, Mode::Hybrid);
+                        let old = ready.targets(Mode::Hybrid, b, None);
+                        assert_eq!(old[0], Some(ready.target));
+                        assert_eq!(old[1..], ready.alternatives(Mode::Hybrid, b));
+                        let live = ready.targets(Mode::Hybrid, b, Some(false));
+                        let held = ready.targets(Mode::Hybrid, b, Some(true));
+                        assert_eq!(live[0], Some(ready.target));
+                        assert_eq!(held[0], Some(b.remote));
+                        for targets in [live, held] {
+                            let mut unique = std::collections::BTreeSet::new();
+                            for target in targets.into_iter().flatten() {
+                                assert!(unique.insert(target) && target.ip() == b.remote.ip());
+                                assert!(target.port() >= 1024);
+                            }
+                            if here != there {
+                                assert_eq!(unique.len(), if targets == held { 3 } else { 2 });
+                                assert!(unique.contains(&b.remote));
+                                assert!(unique.contains(&project(b.remote, e).unwrap()));
+                            } else {
+                                assert_eq!(targets, old);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_reserve_without_a_verified_step_or_beyond_port_bounds() {
+        let s = mk(41000, 35000, 40561);
+        let unknown = select(Mode::Hybrid, None, s, None, Some(3)).unwrap();
+        assert_eq!(
+            unknown.targets(Mode::Hybrid, s, Some(true)),
+            [Some(s.remote), None, None]
+        );
+        for (port, remote) in [(65535, 1), (1024, -1)] {
+            let b = mk(41000, port, 40562);
+            let decision = Decision {
+                target: b.remote,
+                reason: Evidence::RemoteMeasured,
+                agreed: Some(Steps { local: 2, remote }),
+            };
+            assert_eq!(
+                decision.targets(Mode::Hybrid, b, Some(true)),
+                [Some(b.remote), None, None]
+            );
+        }
+    }
+
+    #[test]
+    fn withdraw_unrepresentable_offer_without_losing_the_observation() {
+        for (first, d) in [(65533, 1), (1026, -1)] {
+            let a = mk(first, 35000, 52000);
+            let prev = initial(a, d, 3);
+            let second = shifted(a, d, 3, 2, 1);
+            let step = offer_for(
+                Mode::Hybrid,
+                Some(past(a.local, d)),
+                Some(prev),
+                second.bound,
+                second.local,
+            );
+            assert_eq!(step, None);
+            let ours = select(Mode::Hybrid, Some(prev), second, step, Some(3)).unwrap();
+            assert_eq!(
+                ours.targets(Mode::Hybrid, second, None),
+                [Some(second.remote), None, None]
+            );
+            let flipped = flip(second);
+            let other = select(
+                Mode::Hybrid,
+                Some(initial(flip(a), 3, d)),
+                flipped,
+                Some(3),
+                step,
+            )
+            .unwrap();
+            assert_eq!(
+                other.targets(Mode::Hybrid, flipped, None),
+                [Some(second.local), None, None]
+            );
+        }
     }
 }

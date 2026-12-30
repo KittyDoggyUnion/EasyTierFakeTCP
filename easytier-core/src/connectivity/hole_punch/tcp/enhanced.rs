@@ -62,7 +62,7 @@ impl<P:TcpHolePunchPeerSource> Observer for Weak<P> {
 }
 
 type History = (i64,[SocketAddr;3]);
-type Saved = (Sample,Instant,Option<schedule::Steps>,Option<History>);
+type Saved = (Sample, Instant, Option<schedule::Steps>, Option<History>, bool);
 const WINDOW:Duration=Duration::from_secs(24);
 #[derive(Default)]
 struct State {
@@ -72,7 +72,7 @@ struct State {
 }
 impl State {
     fn active(&self,now:Instant)->bool {
-        self.running || self.retry.is_some_and(|(_,at,_,_)| now.duration_since(at)<=WINDOW)
+        self.running || self.retry.is_some_and(|(_,at,_,_,_)| now.duration_since(at)<=WINDOW)
     }
     fn retain(&self,now:Instant)->bool {
         self.active(now)||self.blocked_until.is_some_and(|t| t>now)
@@ -100,7 +100,7 @@ impl Rounds {
             1=>{anyhow::ensure!(!states.contains_key(&key),"TCP attempt already in progress or cooling down");None}
             2=>{
                 let s=states.get_mut(&key).context("no matching TCP round")?;
-                anyhow::ensure!(!s.running && s.retry.is_some_and(|(_,at,_,_)|now.duration_since(at)>=Duration::from_secs(3)),"invalid TCP retry");
+                anyhow::ensure!(!s.running && s.retry.is_some_and(|(_,at,_,_,_)|now.duration_since(at)>=Duration::from_secs(3)),"invalid TCP retry");
                 Some(s.retry.take().context("missing TCP observation")?)
             }
             _=>anyhow::bail!("unsupported TCP round"),
@@ -138,10 +138,12 @@ impl Session {
             self.peers.paired(peer,self.protocol,role).await?,"TCP pair unavailable");
         let history=stun.tcp_trial_history();
         let saved=self.rounds.claim(peer,self.protocol,number)?;
-        let classification=if let Some((_,_,_,prior))=saved { history.filter(|h|Some(*h)==prior) }else{history};
+        let classification=if let Some((_,_,_,prior,_))=saved { history.filter(|h|Some(*h)==prior) }else{history};
         Ok(Round{
             reserved:Instant::now(),session:self.clone(),mode:Mode::Hybrid,peer,role,number,
-            previous:saved.map(|(s,t,_,_)|(s,t)),classification,agreed:saved.and_then(|x|x.2),
+            previous:saved.map(|(s,t,_,_,_)|(s,t)),classification,agreed:saved.and_then(|x|x.2),
+            extended: saved.is_none_or(|v| v.4),
+            held: None,
             exchange:None,current:None,target:None,progress:Default::default(),
             first_copy_sent:initial_frame::budget(self.protocol,Some("2")),
             contacted:AtomicBool::new(false),elapsed:AtomicBool::new(false),finished:false,
@@ -154,45 +156,146 @@ pub(super) struct Round {
     pub(super) number:u32,
     previous:Option<(Sample,Instant)>,classification:Option<History>,agreed:Option<schedule::Steps>,
     exchange:Option<(Sample,schedule::Decision)>,current:Option<(Sample,Instant)>,target:Option<SocketAddr>,
+    // Only a mutual first exchange permits a retained step on a retry.
+    extended: bool,
+    held: Option<bool>,
     progress:Arc<std::sync::atomic::AtomicU8>,
     first_copy_sent:Option<Arc<initial_frame::Allowance>>,
     contacted:AtomicBool,elapsed:AtomicBool,finished:bool,
 }
 
-pub(super) fn check_fields(number:Option<u32>,step:Option<i32>)->anyhow::Result<()>{
-    anyhow::ensure!(matches!(number,None|Some(1|2)) && step.is_none_or(|v|number.is_some()&&matches!(v,-8..=-1|1..=8)),"invalid enhanced TCP fields");
-    Ok(())
+// Presence and false have distinct meanings on the wire. A legacy peer
+// understands a numeric step but cannot coordinate a measured reserve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Step {
+    pub(super) value: Option<i32>,
+    pub(super) held: Option<bool>,
+}
+
+impl Step {
+    pub(super) fn parse(
+        number: Option<u32>,
+        value: Option<i32>,
+        held: Option<bool>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            matches!(number, None | Some(1 | 2))
+                && value.is_none_or(|v| number.is_some() && matches!(v, -8..=-1 | 1..=8))
+                && (held.is_none() || value.is_some()),
+            "invalid enhanced TCP fields"
+        );
+        Ok(Self { value, held })
+    }
+
+    fn offer(value: Option<i32>, held: bool, extended: bool) -> Self {
+        if value.is_none() || (held && !extended) {
+            return Self::default();
+        }
+        Self {
+            value,
+            held: extended.then_some(held),
+        }
+    }
+
+    fn reconcile(self, other: Self) -> (Option<i32>, Option<i32>, Option<bool>) {
+        match (self.held, other.held) {
+            (Some(local), Some(remote)) => (self.value, other.value, Some(local || remote)),
+            // A step older than the legacy limit must never train the other
+            // end's next round if either side did not opt into the extension.
+            (Some(true), None) | (None, Some(true)) => (None, None, None),
+            _ => (self.value, other.value, None),
+        }
+    }
 }
 
 impl Round {
-    fn prior(&self)->Option<schedule::Prior>{
-        self.previous.map(|(sample,t)|schedule::Prior{sample,age:t.elapsed(),agreed:self.agreed})
+    fn prior(&self) -> Option<schedule::Prior> {
+        self.previous.map(|(sample, t)| schedule::Prior {
+            sample,
+            age: t.elapsed(),
+            agreed: self.agreed,
+        })
     }
-    pub(super) fn offer(&self,bound:u16,local:SocketAddr,stun:&dyn StunInfoProvider)->anyhow::Result<Option<i32>>{
-        let info=stun.get_stun_info();
-        anyhow::ensure!(trial::usable(local) && is_symmetric_tcp_nat(info.tcp_nat_type()) &&
-            info.public_ip.contains(&local.ip().to_string()) && self.reserved.elapsed()<=Duration::from_secs(8)
-            && self.session.peers.enabled(self.peer,self.session.protocol),"stale or disabled TCP mapping");
-        let history=self.classification.filter(|h|stun.tcp_trial_history()==Some(*h)).map(|(_,v)|v);
-        Ok(schedule::offer_for(self.mode,history,self.prior(),bound,local))
+
+    pub(super) fn offer(
+        &self,
+        bound: u16,
+        local: SocketAddr,
+        stun: &dyn StunInfoProvider,
+    ) -> anyhow::Result<Step> {
+        let info = stun.get_stun_info();
+        anyhow::ensure!(
+            trial::usable(local)
+                && is_symmetric_tcp_nat(info.tcp_nat_type())
+                && info.public_ip.contains(&local.ip().to_string())
+                && self.reserved.elapsed() <= Duration::from_secs(8)
+                && self.session.peers.enabled(self.peer, self.session.protocol),
+            "stale or disabled TCP mapping"
+        );
+        let Some((stamp, history)) = self
+            .classification
+            .filter(|h| stun.tcp_trial_history() == Some(*h))
+        else {
+            return Ok(Step::default());
+        };
+        // Only a new local measurement that continues the observed signed
+        // stride gives a nonempty step. Never dial a prior probe address.
+        let step = schedule::offer_for(self.mode, Some(history), self.prior(), bound, local);
+        let held = crate::connectivity::stun::revalidated_tcp_history(stamp);
+        Ok(Step::offer(step, held, self.extended))
     }
-    pub(super) fn exchange(&mut self,bound:u16,local:SocketAddr,remote:SocketAddr,offer:Option<i32>,received:Option<i32>,stun:&dyn StunInfoProvider)->anyhow::Result<Option<i32>>{
-        let sample=Sample{bound,local,remote};
-        let step=self.offer(bound,local,stun)?;
-        anyhow::ensure!(self.exchange.is_none() && (self.role==Role::Responder || (step==offer && (received.is_none()||offer.is_some()))),"inconsistent TCP step");
-        let decision=schedule::select(self.mode,self.prior(),sample,step,received).context("invalid TCP endpoint or step")?;
-        self.current=Some((sample,Instant::now()));
-        self.target=Some(decision.target);
-        self.exchange=Some((sample,decision));
-        tracing::debug!(peer=self.peer,protocol=self.session.protocol.name(),round=self.number,decision=?decision.reason,"paired TCP decision");
-        Ok(decision.reply())
+
+    pub(super) fn exchange(
+        &mut self,
+        bound: u16,
+        local: SocketAddr,
+        remote: SocketAddr,
+        sent: Option<Step>,
+        received: Step,
+        stun: &dyn StunInfoProvider,
+    ) -> anyhow::Result<Step> {
+        let sample = Sample {
+            bound,
+            local,
+            remote,
+        };
+        let checked = self.offer(bound, local, stun)?;
+        anyhow::ensure!(self.exchange.is_none(), "duplicate TCP exchange");
+        // The responder sees the flag sent with the request. Keep that same
+        // classification if the age boundary passed during an otherwise
+        // valid exchange. The measurement and generation are still checked.
+        let offered = match (self.role, sent) {
+            (Role::Responder, None) => checked,
+            (Role::Initiator, Some(request))
+                if checked.value == request.value
+                    && (received.value.is_none() || request.value.is_some())
+                    && (received.held.is_none() || request.held.is_some()) =>
+            {
+                request
+            }
+            _ => anyhow::bail!("inconsistent TCP step"),
+        };
+        let (ours, theirs, held) = offered.reconcile(received);
+        let decision = schedule::select(self.mode, self.prior(), sample, ours, theirs)
+            .context("invalid TCP endpoint or step")?;
+        self.current = Some((sample, Instant::now()));
+        self.target = Some(decision.target);
+        self.exchange = Some((sample, decision));
+        self.held = held;
+        tracing::debug!(peer = self.peer, protocol = self.session.protocol.name(), round = self.number, decision = ?decision.reason, "paired TCP decision");
+        tracing::debug!(round = self.number, ours = ?offered.held, theirs = ?received.held, ?held, "bc_caps");
+        Ok(Step {
+            value: decision.reply(),
+            held: held.and(offered.held),
+        })
     }
+
     fn empty_timeout(&self)->bool{
         self.elapsed.load(Ordering::Relaxed) && !self.contacted.load(Ordering::Relaxed) && self.current.is_some()
     }
     fn complete(mut self,success:bool){
         let retry=if !success && self.number==1 && self.empty_timeout(){
-            self.current.map(|(s,t)|(s,t,self.exchange.and_then(|(_,d)|d.agreed),self.classification))
+            self.current.map(|(s,t)|(s,t,self.exchange.and_then(|(_,d)|d.agreed),self.classification,self.held.is_some()))
         }else{None};
         self.session.rounds.finish(self.peer,self.session.protocol,retry,success);
         self.finished=true;
@@ -339,5 +442,80 @@ mod tests {
         assert!(empty_dial(TcpPunchTransport::FakeTcp, 1));
         assert!(!empty_dial(TcpPunchTransport::FakeTcp, 2));
         assert!(empty_dial(TcpPunchTransport::Tcp, 0));
+    }
+
+    #[test]
+    fn revalidation_requires_a_valid_numbered_step_but_not_new_messages() {
+        assert_eq!(Step::parse(None, None, None).unwrap(), Step::default());
+        for marker in [false, true] {
+            for bad in [None, Some(0), Some(3), Some(u32::MAX)] {
+                assert!(Step::parse(bad, Some(1), Some(marker)).is_err());
+            }
+            for bad in [None, Some(0), Some(-9), Some(9), Some(i32::MIN)] {
+                assert!(Step::parse(Some(2), bad, Some(marker)).is_err());
+            }
+        }
+        let fresh = Step::offer(Some(-4), false, true);
+        let held = Step::offer(Some(2), true, true);
+        let old = Step::offer(Some(2), false, false);
+        assert_eq!(Step::offer(Some(2), true, false), Step::default());
+        assert_eq!(Step::offer(None, false, true), Step::default());
+        assert_eq!(fresh.reconcile(old), (Some(-4), Some(2), None));
+        assert_eq!(held.reconcile(old), (None, None, None));
+        assert_eq!(old.reconcile(held), (None, None, None));
+        assert_eq!(held.reconcile(fresh), (Some(2), Some(-4), Some(true)));
+        assert_eq!(fresh.reconcile(held), (Some(-4), Some(2), Some(true)));
+        assert_eq!(fresh.reconcile(fresh).2, Some(false));
+        assert_eq!(held.reconcile(held).2, Some(true));
+    }
+
+    #[test]
+    fn old_wire_layout_discards_the_optional_bool_and_keeps_original_fields() {
+        use prost::Message;
+        // The old request and response share the field numbers and types.
+        #[derive(Clone, PartialEq, Message)]
+        struct Previous {
+            #[prost(message, optional, tag = "1")]
+            addr: Option<crate::proto::common::SocketAddr>,
+            #[prost(sint32, optional, tag = "2")]
+            step: Option<i32>,
+            #[prost(uint32, optional, tag = "3")]
+            round: Option<u32>,
+        }
+        let addr = SocketAddr::from(([198, 18, 1, 2], 33952));
+        for number in [1, 2] {
+            for step in (-8..=8).filter(|v| *v != 0) {
+                let old = Previous {
+                    addr: Some(addr.into()),
+                    step: Some(step),
+                    round: Some(number),
+                };
+                let bytes = old.encode_to_vec();
+                let mut req = TcpHolePunchRequest::decode(bytes.as_slice()).unwrap();
+                let mut res = TcpHolePunchResponse::decode(bytes.as_slice()).unwrap();
+                assert_eq!(req.tcp_revalidated_v1, None);
+                assert_eq!(res.tcp_revalidated_v1, None);
+                for marker in [None, Some(false), Some(true)] {
+                    req.tcp_revalidated_v1 = marker;
+                    res.tcp_revalidated_v1 = marker;
+                    for raw in [req.encode_to_vec(), res.encode_to_vec()] {
+                        assert_eq!(raw.len(), bytes.len() + 2 * usize::from(marker.is_some()));
+                        assert_eq!(Previous::decode(raw.as_slice()).unwrap(), old);
+                        assert_eq!(
+                            TcpHolePunchRequest::decode(raw.as_slice())
+                                .unwrap()
+                                .tcp_revalidated_v1,
+                            marker
+                        );
+                        assert_eq!(
+                            TcpHolePunchResponse::decode(raw.as_slice())
+                                .unwrap()
+                                .tcp_revalidated_v1,
+                            marker
+                        );
+                    }
+                }
+            }
+        }
     }
 }

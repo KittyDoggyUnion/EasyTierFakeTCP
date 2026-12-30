@@ -602,7 +602,11 @@ where
             return Err(anyhow::anyhow!("tcp nat type unknown not supported").into());
         }
 
-        enhanced::check_fields(input.tcp_round_v1, input.tcp_step_v1)?;
+        let request_step = enhanced::Step::parse(
+            input.tcp_round_v1,
+            input.tcp_step_v1,
+            input.tcp_revalidated_v1,
+        )?;
         if input.tcp_round_v1.is_some() && input.connector_mapped_addr.as_ref().is_none_or(|a| a.port > u16::MAX as u32) {
             return Err(anyhow::anyhow!("invalid mapped port").into());
         }
@@ -644,8 +648,15 @@ where
         );
 
         let reply_step = match round.as_mut() {
-            Some(r) => r.exchange(local_port,local_mapped_addr,remote_mapped_addr,None,input.tcp_step_v1,self.stun.as_ref())?,
-            None => None,
+            Some(r) => r.exchange(
+                local_port,
+                local_mapped_addr,
+                remote_mapped_addr,
+                None,
+                request_step,
+                self.stun.as_ref(),
+            )?,
+            None => enhanced::Step::default(),
         };
         let policies=self.policies.clone();
         let stun=self.stun.clone();
@@ -703,8 +714,9 @@ where
 
         Ok(TcpHolePunchResponse {
             listener_mapped_addr: Some(local_mapped_addr.into()),
-            tcp_step_v1: reply_step,
-            tcp_round_v1:input.tcp_round_v1,
+            tcp_step_v1: reply_step.value,
+            tcp_round_v1: input.tcp_round_v1,
+            tcp_revalidated_v1: reply_step.held,
         })
     }
 }
@@ -884,11 +896,12 @@ where
         super::diagnostics::stage("exchange_mapping");
         let offer = match &round {
             Some(r) => r.offer(local_port, local_mapped_addr, self.stun.as_ref())?,
-            None => None,
+            None => enhanced::Step::default(),
         };
         let req = TcpHolePunchRequest {
-            tcp_step_v1:offer,
-            tcp_round_v1:number,
+            tcp_step_v1: offer.value,
+            tcp_round_v1: number,
+            tcp_revalidated_v1: offer.held,
             connector_mapped_addr: Some(local_mapped_addr.into()),
         };
         let response = match self.transport {
@@ -907,7 +920,11 @@ where
         };
         let response = handle_rpc_result(response, dst_peer_id, &self.blacklist)?;
         super::diagnostics::stage("dial");
-        enhanced::check_fields(response.tcp_round_v1, response.tcp_step_v1)?;
+        let reply = enhanced::Step::parse(
+            response.tcp_round_v1,
+            response.tcp_step_v1,
+            response.tcp_revalidated_v1,
+        )?;
         anyhow::ensure!(
             response.tcp_round_v1 == number,
             "peer did not acknowledge TCP round"
@@ -926,7 +943,14 @@ where
             .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
         let remote_mapped_addr = remote_mapped_addr.into();
         if let Some(mut r)=round.take(){
-            r.exchange(local_port,local_mapped_addr,remote_mapped_addr,offer,response.tcp_step_v1,self.stun.as_ref())?;
+            r.exchange(
+                local_port,
+                local_mapped_addr,
+                remote_mapped_addr,
+                Some(offer),
+                reply,
+                self.stun.as_ref(),
+            )?;
             return Ok(enhanced::hybrid::run(r,self.host.clone(),self.transport_sink.clone(),self.socket_context.clone(),
                 self.peer_source.policies(),self.stun.as_ref()).await);
         }

@@ -292,12 +292,16 @@ message TcpHolePunchRequest {
   common.SocketAddr connector_mapped_addr = 1;
   optional sint32 tcp_step_v1 = 2;
   optional uint32 tcp_round_v1 = 3;
+  // Only meaningful with a step. Omitted by peers using the original scheduler.
+  optional bool tcp_revalidated_v1 = 4;
 }
 
 message TcpHolePunchResponse {
   common.SocketAddr listener_mapped_addr = 1;
   optional sint32 tcp_step_v1 = 2;
   optional uint32 tcp_round_v1 = 3;
+  // Only meaningful with a step. Omitted by peers using the original scheduler.
+  optional bool tcp_revalidated_v1 = 4;
 }
 
 service TcpHolePunchRpc {
