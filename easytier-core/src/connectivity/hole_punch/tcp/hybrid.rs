@@ -17,17 +17,20 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
     mode: Mode,
     extra: [bool; 2],
     progress: &AtomicU8,
-    replace: Option<&AtomicU8>,
+    replace: Option<(&AtomicU8, schedule::Order)>,
     protocol: TcpPunchTransport,
     start: impl Fn(usize) -> F,
 ) -> Outcome<T> {
     if !extra[0] {
         return start(0).await;
     }
-    let stagger = if replace.is_some() {
-        CROSS_STAGGER
-    } else {
-        STAGGER
+    // The aligned attempt may need either adjacent pair to overlap.
+    // A half-dial offset maximizes the shorter overlap, without extending
+    // any socket timeout. Initial and restored BC timings are unchanged.
+    let stagger = match replace {
+        Some((_, schedule::Order::Aligned)) => DIAL / 2,
+        Some(_) => CROSS_STAGGER,
+        None => STAGGER,
     };
     let mut last = extra[1];
     let pair = async {
@@ -78,7 +81,7 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
                     // Slot zero has actually timed out without contact.
                     // Give slot one its normal priority, then fill only the
                     // freed slot. No extra dial on cancellation or contact.
-                    let Some(progress) = replace.filter(|_| last) else {
+                    let Some((progress, _)) = replace.filter(|_| last) else {
                         return other.await;
                     };
                     tokio::select! {
@@ -220,8 +223,7 @@ async fn one<H: TcpHolePunchHost>(
         r.number,
         r.mode,
         r.held,
-        r.exchange
-            .is_some_and(|(s, plan)| plan.targets(r.mode, s, r.held)[1].is_some()),
+        r.plan().is_some_and(|plan| plan.targets[1].is_some()),
     );
     let pending = host.connect_tcp(options);
     let state = ACTIVE.with(|(expected, _, copy)| (*expected, progress.clone(), copy.clone()));
@@ -276,18 +278,15 @@ async fn conduct<H: TcpHolePunchHost>(
             && r.current.map(|x| x.0) == Some(sample),
         "changed paired decision"
     );
-    let aims = decision.targets(r.mode, sample, r.held);
+    let plan = r.plan().context("missing paired targets")?;
+    let aims = plan.targets;
     let [_, second, last] = aims;
     anyhow::ensure!(
         r.number == 2 || (second.is_none() && last.is_none()),
         "illegal first-round competition"
     );
-    let staggered = r.held == Some(true)
-        && last.is_some()
-        && matches!(
-            decision.reason,
-            trial::Evidence::RemoteAdvanced | trial::Evidence::RemoteMeasured
-        );
+    let staggered = plan.order.is_some();
+    tracing::debug!(round = r.number, order = ?plan.order, remembered = r.miss.is_some(), "sequence_retry");
     tracing::debug!(round = r.number, held = ?r.held, staggered, measured_first = aims[0] == Some(sample.remote), "bc_pair");
     let backup = Arc::new(AtomicU8::new(0));
     let protocol = r.session.protocol;
@@ -296,7 +295,7 @@ async fn conduct<H: TcpHolePunchHost>(
         r.mode,
         [second.is_some(), last.is_some()],
         &first,
-        staggered.then_some(backup.as_ref()),
+        plan.order.map(|order| (backup.as_ref(), order)),
         protocol,
         |slot| {
             let state = match slot {
@@ -371,7 +370,7 @@ pub(crate) async fn run<H: TcpHolePunchHost>(
     if let Err(error) = result {
         tracing::debug!(?error, "enhanced_tcp combined attempt ended");
     }
-    r.complete(admitted);
+    r.complete(admitted, stun);
     if admitted {
         Reason::Admitted
     } else if retry {
@@ -585,7 +584,7 @@ mod tests {
                     Mode::Hybrid,
                     [true, true],
                     &first,
-                    Some(&second),
+                    Some((&second, schedule::Order::Cross)),
                     protocol,
                     |slot| {
                         let starts = &starts;
@@ -643,7 +642,7 @@ mod tests {
                 Mode::Hybrid,
                 [true, true],
                 &first,
-                Some(&second),
+                Some((&second, schedule::Order::Cross)),
                 TcpPunchTransport::FakeTcp,
                 |slot| {
                     let starts = &starts;
@@ -684,7 +683,7 @@ mod tests {
             Mode::Hybrid,
             [true, true],
             &first,
-            Some(&second),
+            Some((&second, schedule::Order::Cross)),
             TcpPunchTransport::Tcp,
             |slot| {
                 let active = &active;
@@ -721,7 +720,7 @@ mod tests {
                 Mode::Hybrid,
                 [true, true],
                 &first,
-                cross.then_some(&second),
+                cross.then_some((&second, schedule::Order::Cross)),
                 TcpPunchTransport::Tcp,
                 |slot| async move {
                     if slot == 0 {
@@ -814,6 +813,53 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), check)
                 .await
                 .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_learned_alignment_balances_the_two_overlap_windows() {
+        for protocol in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            for order in [
+                schedule::Order::Cross,
+                schedule::Order::Aligned,
+                schedule::Order::Restore,
+            ] {
+                let status = u8::from(protocol == TcpPunchTransport::FakeTcp);
+                let first = AtomicU8::new(status);
+                let second = AtomicU8::new(status);
+                let offset = if order == schedule::Order::Aligned {
+                    DIAL / 2
+                } else {
+                    CROSS_STAGGER
+                };
+                let start = TestInstant::now();
+                let times = Mutex::new(Vec::new());
+                let result = compete::<(), _>(
+                    Mode::Hybrid,
+                    [true, true],
+                    &first,
+                    Some((&second, order)),
+                    protocol,
+                    |slot| {
+                        let times = &times;
+                        async move {
+                            times.lock().unwrap().push((slot, start.elapsed()));
+                            sleep(DIAL).await;
+                            Ok(None)
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(result.is_none());
+                let seen = times.into_inner().unwrap();
+                assert_eq!(seen.len(), 3);
+                for (i, t) in [Duration::ZERO, offset, DIAL].into_iter().enumerate() {
+                    assert_eq!(seen[i].0, i);
+                    assert!((t..t + Duration::from_millis(4)).contains(&seen[i].1));
+                }
+                assert!(start.elapsed() < DIAL * 2 + Duration::from_millis(5));
+            }
         }
     }
 }

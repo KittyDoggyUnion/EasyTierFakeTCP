@@ -45,11 +45,18 @@ fn permitted(me:PeerId, c:&TcpPunchCandidate, protocol:TcpPunchTransport, role:R
 }
 #[async_trait]
 trait Observer: Send + Sync {
+    fn revision(&self) -> Option<u64>;
     fn enabled(&self, peer:PeerId, protocol:TcpPunchTransport)->bool;
     async fn paired(&self,peer:PeerId,protocol:TcpPunchTransport,role:Role)->anyhow::Result<bool>;
 }
 #[async_trait]
 impl<P:TcpHolePunchPeerSource> Observer for Weak<P> {
+    fn revision(&self) -> Option<u64> {
+        let source = self.upgrade()?;
+        let changes = super::super::diagnostics::PunchPolicy::changes(source.policies());
+        let revision = *changes.borrow();
+        Some(revision)
+    }
     fn enabled(&self,peer:PeerId,protocol:TcpPunchTransport)->bool {
         self.upgrade().is_some_and(|source| source.enhanced_tcp_allowed(protocol) && source.allow_punch(peer,protocol.name()))
     }
@@ -61,62 +68,144 @@ impl<P:TcpHolePunchPeerSource> Observer for Weak<P> {
     }
 }
 
-type History = (i64,[SocketAddr;3]);
-type Saved = (Sample, Instant, Option<schedule::Steps>, Option<History>, bool);
-const WINDOW:Duration=Duration::from_secs(24);
+type History = (i64, [SocketAddr; 3]);
+
+#[derive(Clone, Copy)]
+struct Saved {
+    sample: Sample,
+    at: Instant,
+    agreed: Option<schedule::Steps>,
+    history: Option<History>,
+    confirmed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Remembered {
+    role: Role,
+    revision: u64,
+    history: History,
+    miss: schedule::Miss,
+}
+
+const WINDOW: Duration = Duration::from_secs(24);
+
 #[derive(Default)]
 struct State {
-    running:bool,
-    retry:Option<Saved>,
-    blocked_until:Option<Instant>,
+    running: bool,
+    retry: Option<Saved>,
+    blocked_until: Option<Instant>,
+    memory: Option<Remembered>,
 }
+
 impl State {
-    fn active(&self,now:Instant)->bool {
-        self.running || self.retry.is_some_and(|(_,at,_,_,_)| now.duration_since(at)<=WINDOW)
+    fn active(&self, now: Instant) -> bool {
+        self.running
+            || self
+                .retry
+                .is_some_and(|p| now.duration_since(p.at) <= WINDOW)
     }
-    fn retain(&self,now:Instant)->bool {
-        self.active(now)||self.blocked_until.is_some_and(|t| t>now)
+
+    fn blocked(&self, now: Instant) -> bool {
+        self.blocked_until.is_some_and(|t| t > now)
+    }
+
+    fn retain(&self, now: Instant) -> bool {
+        self.active(now) || self.blocked(now) ||
+            // A hint is usable for one window after the normal cooldown.
+            // Its lifetime neither schedules a dial nor extends the block.
+            (self.memory.is_some() && self.blocked_until.is_some_and(|t| now <= t + WINDOW))
     }
 }
+
 // Both transports share one in-flight slot per peer. Only fully silent first
 // attempts own a second turn. Never let one peer spend another peer's budget.
 #[derive(Default)]
-pub(super) struct Rounds(Mutex<HashMap<(PeerId,TcpPunchTransport),State>>);
+pub(super) struct Rounds(Mutex<HashMap<(PeerId, TcpPunchTransport), State>>);
 
 impl Rounds {
-    fn available(&self,id:PeerId,protocol:TcpPunchTransport)->bool {
-        let now=Instant::now();
-        let states=self.0.lock().unwrap();
-        !states.get(&(id,protocol)).is_some_and(|s| s.blocked_until.is_some_and(|t|t>now))
-        && !states.get(&(id,other(protocol))).is_some_and(|s|s.active(now))
+    fn available(&self, id: PeerId, protocol: TcpPunchTransport) -> bool {
+        let now = Instant::now();
+        let states = self.0.lock().unwrap();
+        !states.get(&(id, protocol)).is_some_and(|s| s.blocked(now))
+            && !states
+                .get(&(id, other(protocol)))
+                .is_some_and(|s| s.active(now))
     }
-    fn claim(&self,id:PeerId,protocol:TcpPunchTransport,number:u32)->anyhow::Result<Option<Saved>>{
-        let now=Instant::now();
-        let mut states=self.0.lock().unwrap();
-        states.retain(|_,s|s.retain(now));
-        anyhow::ensure!(!states.get(&(id,other(protocol))).is_some_and(|s|s.active(now)),"other TCP transport busy");
-        let key=(id,protocol);
-        let retry=match number {
-            1=>{anyhow::ensure!(!states.contains_key(&key),"TCP attempt already in progress or cooling down");None}
-            2=>{
-                let s=states.get_mut(&key).context("no matching TCP round")?;
-                anyhow::ensure!(!s.running && s.retry.is_some_and(|(_,at,_,_,_)|now.duration_since(at)>=Duration::from_secs(3)),"invalid TCP retry");
-                Some(s.retry.take().context("missing TCP observation")?)
+
+    fn claim(
+        &self,
+        id: PeerId,
+        protocol: TcpPunchTransport,
+        number: u32,
+    ) -> anyhow::Result<(Option<Saved>, Option<Remembered>)> {
+        let mut states = self.0.lock().unwrap();
+        let now = Instant::now();
+        states.retain(|_, s| s.retain(now));
+        anyhow::ensure!(
+            !states
+                .get(&(id, other(protocol)))
+                .is_some_and(|s| s.active(now)),
+            "other TCP transport busy"
+        );
+        let key = (id, protocol);
+        let retry = match number {
+            1 => {
+                anyhow::ensure!(
+                    !states
+                        .get(&key)
+                        .is_some_and(|s| s.active(now) || s.blocked(now)),
+                    "TCP attempt already in progress or cooling down"
+                );
+                None
             }
-            _=>anyhow::bail!("unsupported TCP round"),
+            2 => {
+                let s = states.get(&key).context("no matching TCP round")?;
+                anyhow::ensure!(
+                    !s.running
+                        && s.retry
+                            .is_some_and(|p| now.duration_since(p.at) >= Duration::from_secs(3)),
+                    "invalid TCP retry"
+                );
+                s.retry
+            }
+            _ => anyhow::bail!("unsupported TCP round"),
         };
-        states.insert(key,State{running:true,..Default::default()});
-        Ok(retry)
+        let old = states.insert(
+            key,
+            State {
+                running: true,
+                ..Default::default()
+            },
+        );
+        Ok((retry, old.and_then(|s| s.memory)))
     }
-    fn finish(&self,id:PeerId,protocol:TcpPunchTransport,retry:Option<Saved>,success:bool){
-        let mut map=self.0.lock().unwrap();
-        let key=(id,protocol);
-        if success {map.remove(&key);}
-        else {
-            map.insert(key,State{running:false,retry,blocked_until:retry.is_none().then(||Instant::now()+WINDOW)});
+
+    fn finish(
+        &self,
+        id: PeerId,
+        protocol: TcpPunchTransport,
+        retry: Option<Saved>,
+        success: bool,
+        memory: Option<Remembered>,
+    ) {
+        let mut map = self.0.lock().unwrap();
+        let key = (id, protocol);
+        if success {
+            map.remove(&key);
+        } else {
+            map.insert(
+                key,
+                State {
+                    running: false,
+                    retry,
+                    blocked_until: retry.is_none().then(|| Instant::now() + WINDOW),
+                    memory,
+                },
+            );
         }
     }
 }
+
 fn other(p:TcpPunchTransport)->TcpPunchTransport {
     match p {TcpPunchTransport::Tcp=>TcpPunchTransport::FakeTcp,TcpPunchTransport::FakeTcp=>TcpPunchTransport::Tcp}
 }
@@ -133,20 +222,52 @@ impl Session {
         self.peers.enabled(c.peer_id,self.protocol) && permitted(me,c,self.protocol,Role::Initiator)
             && self.rounds.available(c.peer_id,self.protocol)
     }
-    pub(super) async fn reserve(self:&Arc<Self>,peer:PeerId,role:Role,number:u32,stun:&dyn StunInfoProvider)->anyhow::Result<Round>{
-        anyhow::ensure!(is_symmetric_tcp_nat(stun.get_stun_info().tcp_nat_type()) &&
-            self.peers.paired(peer,self.protocol,role).await?,"TCP pair unavailable");
-        let history=stun.tcp_trial_history();
-        let saved=self.rounds.claim(peer,self.protocol,number)?;
-        let classification=if let Some((_,_,_,prior,_))=saved { history.filter(|h|Some(*h)==prior) }else{history};
-        Ok(Round{
-            reserved:Instant::now(),session:self.clone(),mode:Mode::Hybrid,peer,role,number,
-            previous:saved.map(|(s,t,_,_,_)|(s,t)),classification,agreed:saved.and_then(|x|x.2),
-            extended: saved.is_none_or(|v| v.4),
+    pub(super) async fn reserve(
+        self: &Arc<Self>,
+        peer: PeerId,
+        role: Role,
+        number: u32,
+        stun: &dyn StunInfoProvider,
+    ) -> anyhow::Result<Round> {
+        anyhow::ensure!(
+            is_symmetric_tcp_nat(stun.get_stun_info().tcp_nat_type())
+                && self.peers.paired(peer, self.protocol, role).await?,
+            "TCP pair unavailable"
+        );
+        let history = stun.tcp_trial_history();
+        let revision = self.peers.revision().context("TCP peer source stopped")?;
+        let (saved, memory) = self.rounds.claim(peer, self.protocol, number)?;
+        let classification = match saved {
+            Some(p) => history.filter(|h| Some(*h) == p.history),
+            None => history,
+        };
+        let miss = memory
+            .filter(|m| {
+                m.role == role && m.revision == revision && Some(m.history) == classification
+            })
+            .map(|m| m.miss);
+        Ok(Round {
+            reserved: Instant::now(),
+            session: self.clone(),
+            mode: Mode::Hybrid,
+            peer,
+            role,
+            number,
+            previous: saved.map(|s| (s.sample, s.at)),
+            classification,
+            agreed: saved.and_then(|s| s.agreed),
+            extended: saved.is_none_or(|v| v.confirmed),
+            miss,
+            revision,
             held: None,
-            exchange:None,current:None,target:None,progress:Default::default(),
-            first_copy_sent:initial_frame::budget(self.protocol,Some("2")),
-            contacted:AtomicBool::new(false),elapsed:AtomicBool::new(false),finished:false,
+            exchange: None,
+            current: None,
+            target: None,
+            progress: Default::default(),
+            first_copy_sent: initial_frame::budget(self.protocol, Some("2")),
+            contacted: AtomicBool::new(false),
+            elapsed: AtomicBool::new(false),
+            finished: false,
         })
     }
 }
@@ -158,6 +279,8 @@ pub(super) struct Round {
     exchange:Option<(Sample,schedule::Decision)>,current:Option<(Sample,Instant)>,target:Option<SocketAddr>,
     // Only a mutual first exchange permits a retained step on a retry.
     extended: bool,
+    revision: u64,
+    miss: Option<schedule::Miss>,
     held: Option<bool>,
     progress:Arc<std::sync::atomic::AtomicU8>,
     first_copy_sent:Option<Arc<initial_frame::Allowance>>,
@@ -240,8 +363,19 @@ impl Round {
         };
         // Only a new local measurement that continues the observed signed
         // stride gives a nonempty step. Never dial a prior probe address.
-        let step = schedule::offer_for(self.mode, Some(history), self.prior(), bound, local);
         let held = crate::connectivity::stun::revalidated_tcp_history(stamp);
+        let prior = self.prior();
+        let step = schedule::offer_for(self.mode, Some(history), prior, bound, local).or_else(|| {
+            let miss = self.miss?;
+            if self.mode != Mode::Hybrid
+                || !self.extended
+                || !held
+                || self.session.peers.revision() != Some(self.revision)
+            {
+                return None;
+            }
+            miss.offer(prior, bound, local)
+        });
         Ok(Step::offer(step, held, self.extended))
     }
 
@@ -282,6 +416,11 @@ impl Round {
         self.target = Some(decision.target);
         self.exchange = Some((sample, decision));
         self.held = held;
+        // An old or newly reclassified peer cannot corroborate an earlier
+        // failure. The ordinary measured path remains available.
+        if received.held != Some(true) || offered.held != Some(true) {
+            self.miss = None;
+        }
         tracing::debug!(peer = self.peer, protocol = self.session.protocol.name(), round = self.number, decision = ?decision.reason, "paired TCP decision");
         tracing::debug!(round = self.number, ours = ?offered.held, theirs = ?received.held, ?held, "bc_caps");
         Ok(Step {
@@ -293,13 +432,63 @@ impl Round {
     fn empty_timeout(&self)->bool{
         self.elapsed.load(Ordering::Relaxed) && !self.contacted.load(Ordering::Relaxed) && self.current.is_some()
     }
-    fn complete(mut self,success:bool){
-        let retry=if !success && self.number==1 && self.empty_timeout(){
-            self.current.map(|(s,t)|(s,t,self.exchange.and_then(|(_,d)|d.agreed),self.classification,self.held.is_some()))
-        }else{None};
-        self.session.rounds.finish(self.peer,self.session.protocol,retry,success);
-        self.finished=true;
+    fn plan(&self) -> Option<schedule::Plan> {
+        let (s, decision) = self.exchange?;
+        Some(decision.plan(
+            self.mode,
+            s,
+            self.held,
+            self.previous.map(|p| p.0),
+            self.miss,
+        ))
     }
+
+    fn remember(&self, stun: &dyn StunInfoProvider) -> Option<Remembered> {
+        if !self.empty_timeout()
+            || self.held != Some(true)
+            || self.session.peers.revision() != Some(self.revision)
+            || !self.session.peers.enabled(self.peer, self.session.protocol)
+        {
+            return None;
+        }
+        let history = self
+            .classification
+            .filter(|h| stun.tcp_trial_history() == Some(*h))?;
+        let miss = match self.number {
+            1 => self.miss?,
+            2 => {
+                let (s, d) = self.exchange?;
+                schedule::Miss::after(s, d, self.plan()?)?
+            }
+            _ => return None,
+        };
+        Some(Remembered {
+            role: self.role,
+            revision: self.revision,
+            history,
+            miss,
+        })
+    }
+
+    fn complete(mut self, success: bool, stun: &dyn StunInfoProvider) {
+        let retry = if !success && self.number == 1 && self.empty_timeout() {
+            self.current.map(|(sample, at)| Saved {
+                sample,
+                at,
+                agreed: self.exchange.and_then(|(_, d)| d.agreed),
+                history: self.classification,
+                confirmed: self.held.is_some(),
+            })
+        } else {
+            None
+        };
+        let memory = if success { None } else { self.remember(stun) };
+        self.session
+            .rounds
+            .finish(self.peer, self.session.protocol, retry, success, memory);
+        self.finished = true;
+    }
+
     fn check_socket<S: VirtualTcpSocket>(
         &self,
         socket: &S,
@@ -331,9 +520,13 @@ impl Round {
     }
 
 }
-impl Drop for Round{
-    fn drop(&mut self){
-        if !self.finished{self.session.rounds.finish(self.peer,self.session.protocol,None,false);}
+impl Drop for Round {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.session
+                .rounds
+                .finish(self.peer, self.session.protocol, None, false, None);
+        }
     }
 }
 async fn guarded_attempt(
@@ -517,5 +710,301 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+
+// Exercise the real RPC offer/response and cooldown state without sockets.
+// Only stored monotonic timestamps are moved in this module.
+#[cfg(test)]
+mod sequence_tests {
+    use super::*;
+    use crate::proto::common::StunInfo;
+    use schedule::Order;
+    use std::sync::atomic::AtomicU64;
+
+    struct Policy(Arc<AtomicU64>);
+    #[async_trait]
+    impl Observer for Policy {
+        fn revision(&self) -> Option<u64> {
+            Some(self.0.load(Ordering::Relaxed))
+        }
+        fn enabled(&self, _: PeerId, _: TcpPunchTransport) -> bool {
+            true
+        }
+        async fn paired(&self, _: PeerId, _: TcpPunchTransport, _: Role) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+    }
+    struct Probes {
+        ip: u8,
+        stamp: i64,
+    }
+    impl Probes {
+        fn addr(&self, n: u16) -> SocketAddr {
+            let p = if self.ip == 1 {
+                31000 + 4 * n
+            } else {
+                45000 - 2 * n
+            };
+            SocketAddr::from(([198, 18, self.ip, 2], p))
+        }
+    }
+    #[async_trait]
+    impl StunInfoProvider for Probes {
+        fn get_stun_info(&self) -> StunInfo {
+            StunInfo {
+                tcp_nat_type: NatType::Symmetric as i32,
+                public_ip: vec![self.addr(0).ip().to_string()],
+                ..Default::default()
+            }
+        }
+        fn tcp_trial_history(&self) -> Option<History> {
+            Some((self.stamp, [self.addr(0), self.addr(1), self.addr(2)]))
+        }
+        async fn get_udp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+            unreachable!()
+        }
+        async fn get_tcp_port_mapping(&self, _: u16) -> anyhow::Result<SocketAddr> {
+            unreachable!()
+        }
+        fn update_stun_info(&self) {
+            unreachable!()
+        }
+    }
+    struct Side {
+        session: Arc<Session>,
+        probes: Probes,
+        revision: Arc<AtomicU64>,
+        role: Role,
+    }
+    impl Side {
+        fn new(ip: u8, protocol: TcpPunchTransport) -> Self {
+            let revision = Arc::new(AtomicU64::new(11));
+            let session = Arc::new(Session {
+                peers: Box::new(Policy(revision.clone())),
+                protocol,
+                rounds: Default::default(),
+            });
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                - 80;
+            Self {
+                session,
+                probes: Probes { ip, stamp },
+                revision,
+                role: if ip == 1 {
+                    Role::Initiator
+                } else {
+                    Role::Responder
+                },
+            }
+        }
+        fn key(&self) -> (PeerId, TcpPunchTransport) {
+            (45, self.session.protocol)
+        }
+        async fn start(&self, n: u32) -> Round {
+            self.session
+                .reserve(self.key().0, self.role, n, &self.probes)
+                .await
+                .unwrap()
+        }
+        fn change(&self, f: impl FnOnce(&mut State)) {
+            let mut all = self.session.rounds.0.lock().unwrap();
+            f(all.get_mut(&self.key()).unwrap());
+        }
+        fn elapsed(&self, n: u64) {
+            self.change(|s| s.blocked_until = Some(Instant::now() - Duration::from_secs(n)));
+        }
+        fn finish_first(&self, r: Round) {
+            r.elapsed.store(true, Ordering::Relaxed);
+            r.complete(false, &self.probes);
+            assert!(
+                self.session
+                    .rounds
+                    .claim(45, self.session.protocol, 2)
+                    .is_err()
+            );
+            self.change(|s| s.retry.as_mut().unwrap().at = Instant::now() - Duration::from_secs(4));
+        }
+        fn finish_miss(&self, r: Round, remember: bool) {
+            r.elapsed.store(true, Ordering::Relaxed);
+            r.complete(false, &self.probes);
+            self.change(|s| assert_eq!(s.memory.is_some(), remember));
+            assert!(!self.session.rounds.available(45, self.session.protocol));
+            assert!(
+                self.session
+                    .rounds
+                    .claim(45, self.session.protocol, 1)
+                    .is_err()
+            );
+            self.elapsed(1);
+            assert!(self.session.rounds.available(45, self.session.protocol));
+        }
+    }
+
+    async fn exchange(a: &Side, b: &Side, n: u32, x: u16, y: u16) -> (Round, Round) {
+        let mut l = a.start(n).await;
+        let mut r = b.start(n).await;
+        let (u, v) = (a.probes.addr(x), b.probes.addr(y));
+        let (client, server, x, y, u, v, local, peer) = match (a.role, b.role) {
+            (Role::Initiator, Role::Responder) => (&mut l, &mut r, x, y, u, v, a, b),
+            (Role::Responder, Role::Initiator) => (&mut r, &mut l, y, x, v, u, b, a),
+            _ => panic!("the test must have exactly one initiator"),
+        };
+        let step = client.offer(51000 + x, u, &local.probes).unwrap();
+        let response = server
+            .exchange(52000 + y, v, u, None, step, &peer.probes)
+            .unwrap();
+        client
+            .exchange(51000 + x, u, v, Some(step), response, &local.probes)
+            .unwrap();
+        let (u, v) = if a.role == Role::Initiator {
+            (u, v)
+        } else {
+            (v, u)
+        };
+        let p = l.plan().unwrap();
+        let q = r.plan().unwrap();
+        assert_eq!(p.targets[0], Some(v));
+        assert_eq!(q.targets[0], Some(u));
+        assert_eq!(p.order, q.order);
+        if n == 1 {
+            assert_eq!(p.targets[1..], [None, None]);
+            assert_eq!(q.targets[1..], [None, None]);
+        }
+        (l, r)
+    }
+    async fn retry(a: &Side, b: &Side, x: u16, y: u16) -> (Round, Round) {
+        let (l, r) = exchange(a, b, 1, x, y).await;
+        a.finish_first(l);
+        b.finish_first(r);
+        exchange(a, b, 2, x + 1, y + 2).await
+    }
+    async fn primed(protocol: TcpPunchTransport) -> (Side, Side) {
+        let a = Side::new(1, protocol);
+        let b = Side::new(2, protocol);
+        let (l, r) = retry(&a, &b, 3, 3).await;
+        assert_eq!(l.plan().unwrap().order, Some(Order::Cross));
+        a.finish_miss(l, true);
+        b.finish_miss(r, true);
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn paired_miss_aligns_then_crosses_once_with_no_self_scheduling() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let (a, b) = primed(proto).await;
+            let (l, r) = retry(&a, &b, 6, 9).await;
+            assert_eq!(r.plan().unwrap().order, Some(Order::Aligned));
+            assert_eq!(r.plan().unwrap().targets[1], Some(a.probes.addr(8)));
+            a.finish_miss(l, true);
+            b.finish_miss(r, true);
+            let (l, r) = retry(&a, &b, 9, 15).await;
+            assert_eq!(r.plan().unwrap().order, Some(Order::Restore));
+            assert_eq!(r.plan().unwrap().targets[1], Some(a.probes.addr(12)));
+            a.finish_miss(l, false);
+            b.finish_miss(r, false);
+            let (l, r) = retry(&a, &b, 12, 21).await;
+            assert_eq!(l.plan().unwrap().targets[1], None);
+            assert_eq!(r.plan().unwrap().targets[1], None);
+            a.finish_miss(l, false);
+            b.finish_miss(r, false);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_on_probes_revision_ttl_role_and_unrelated_allocations() {
+        for reason in 0..6 {
+            let (mut a, mut b) = primed(TcpPunchTransport::FakeTcp).await;
+            let mut x = 6;
+            match reason {
+                0 => a.probes.stamp += 1,
+                1 => {
+                    a.revision.fetch_add(1, Ordering::Relaxed);
+                }
+                2 => a.elapsed(25),
+                3 => std::mem::swap(&mut a.role, &mut b.role),
+                4 => x = 12,
+                _ => a.session.rounds.0.lock().unwrap().clear(),
+            }
+            let (l, r) = retry(&a, &b, x, 9).await;
+            assert_eq!(l.plan().unwrap().targets[1], None);
+            assert_eq!(r.plan().unwrap().targets[1], None);
+            a.finish_miss(l, false);
+            b.finish_miss(r, false);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_contact_cancellation_success_and_peer_boundaries_do_not_train() {
+        for outcome in 0..5 {
+            let (a, b) = primed(TcpPunchTransport::Tcp).await;
+            let elsewhere = a
+                .session
+                .rounds
+                .claim(99, TcpPunchTransport::Tcp, 1)
+                .unwrap();
+            assert!(elsewhere.1.is_none());
+            a.session
+                .rounds
+                .finish(99, TcpPunchTransport::Tcp, None, true, None);
+            let other = a
+                .session
+                .rounds
+                .claim(45, TcpPunchTransport::FakeTcp, 1)
+                .unwrap();
+            assert!(other.1.is_none());
+            assert!(
+                a.session
+                    .rounds
+                    .claim(45, TcpPunchTransport::Tcp, 1)
+                    .is_err()
+            );
+            a.session
+                .rounds
+                .finish(45, TcpPunchTransport::FakeTcp, None, true, None);
+            let (l, r) = retry(&a, &b, 6, 9).await;
+            assert_eq!(r.plan().unwrap().order, Some(Order::Aligned));
+            match outcome {
+                0 => drop(r),
+                1 => r.complete(true, &b.probes),
+                2 => r.complete(false, &b.probes),
+                3 => {
+                    r.contacted.store(true, Ordering::Relaxed);
+                    r.elapsed.store(true, Ordering::Relaxed);
+                    r.complete(false, &b.probes);
+                }
+                _ => {
+                    b.revision.fetch_add(1, Ordering::Relaxed);
+                    r.elapsed.store(true, Ordering::Relaxed);
+                    r.complete(false, &b.probes);
+                }
+            }
+            drop(l);
+            let states = b.session.rounds.0.lock().unwrap();
+            assert!(
+                states
+                    .get(&b.key())
+                    .is_none_or(|s| s.memory.is_none() && s.retry.is_none() && !s.running)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_responder_rejects_a_forged_local_offer_and_clears_the_hint() {
+        let (a, b) = primed(TcpPunchTransport::Tcp).await;
+        let mut r = b.start(1).await;
+        let u = a.probes.addr(6);
+        let v = b.probes.addr(9);
+        let bogus = r.offer(52009, v, &b.probes).unwrap();
+        assert!(
+            r.exchange(52009, v, u, Some(bogus), Step::default(), &b.probes)
+                .is_err()
+        );
+        drop(r);
+        b.change(|s| assert!(s.memory.is_none() && s.retry.is_none() && !s.running));
     }
 }

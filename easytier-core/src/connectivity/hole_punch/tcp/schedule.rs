@@ -280,6 +280,144 @@ pub(super) fn select(
     })
 }
 
+/// Only a fully silent, three-target asymmetric retry can leave a hint.
+/// The first dial in each new attempt still uses its current measurement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Order {
+    Cross,
+    Aligned,
+    Restore,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Miss {
+    last: Sample,
+    steps: Steps,
+    reason: Evidence,
+    order: Order,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Plan {
+    pub targets: [Option<SocketAddr>; 3],
+    pub order: Option<Order>,
+}
+
+impl Miss {
+    pub(super) fn after(sample: Sample, decision: Decision, plan: Plan) -> Option<Self> {
+        let order = plan.order?;
+        if order == Order::Restore || plan.targets[2].is_none() {
+            return None;
+        }
+        Some(Self {
+            last: sample,
+            steps: decision.agreed?,
+            reason: decision.reason,
+            order,
+        })
+    }
+
+    // Three different targets plus the new STUN measurement can advance a
+    // monotonic allocator by at most four steps without unrelated traffic.
+    // Reject a zero, backwards, fractional, or larger change. No wrapping.
+    fn distance(old: SocketAddr, now: SocketAddr, step: i16) -> Option<u8> {
+        if !usable(now) || !usable(old) || old.ip() != now.ip() || step == 0 {
+            return None;
+        }
+        (1..=4).find(|&n| gap(old, now) == i32::from(n) * i32::from(step))
+    }
+
+    fn distances(self, first: Sample) -> Option<(u8, u8)> {
+        if !first.valid() || first.bound == self.last.bound {
+            return None;
+        }
+        Some((
+            Self::distance(self.last.local, first.local, self.steps.local)?,
+            Self::distance(self.last.remote, first.remote, self.steps.remote)?,
+        ))
+    }
+
+    /// Reuse the previously verified step only with a new, consistent pair
+    /// of measured anchors. The caller checks generation and policy first.
+    pub(super) fn offer(self, prior: Option<Prior>, bound: u16, local: SocketAddr) -> Option<i32> {
+        if bound == 0 || bound == self.last.bound || !usable(local) {
+            return None;
+        }
+        let step = self.steps.local;
+        if let Some(p) = prior {
+            self.distances(p.sample)?;
+            if p.sample.bound == bound
+                || p.agreed != Some(self.steps)
+                || !fresh(Mode::Hybrid, p.age)
+            {
+                return None;
+            }
+            // Withdraw the step if this side no longer has the same role.
+            // A missing offer makes both peers keep the measured address.
+            let expected = match self.reason {
+                Evidence::RemoteAdvanced => 1,
+                Evidence::RemoteMeasured => 2,
+                _ => return None,
+            };
+            if movement(p.sample.local, local, step) != Some(expected) {
+                return None;
+            }
+            project(local, 2 * step)?;
+        } else {
+            Self::distance(self.last.local, local, step)?;
+            project(local, step)?;
+        }
+        Some(i32::from(step))
+    }
+
+    fn next(self, first: Sample, decision: Decision) -> Option<Order> {
+        let (a, b) = self.distances(first)?;
+        if decision.agreed != Some(self.steps) || decision.reason != self.reason {
+            return None;
+        }
+        // When the two allocators together advanced seven or eight steps
+        // out of eight, there is little evidence of reuse. A timing loss
+        // can make a correct crossed schedule go silent as well.
+        Some(if self.order == Order::Cross && a + b <= 6 {
+            Order::Aligned
+        } else {
+            Order::Restore
+        })
+    }
+}
+
+impl Decision {
+    pub(super) fn plan(
+        self,
+        mode: Mode,
+        sample: Sample,
+        held: Option<bool>,
+        previous: Option<Sample>,
+        miss: Option<Miss>,
+    ) -> Plan {
+        let mut targets = self.targets(mode, sample, held);
+        let order = match (mode, held, self.reason, targets[2], previous) {
+            (
+                Mode::Hybrid,
+                Some(true),
+                Evidence::RemoteAdvanced | Evidence::RemoteMeasured,
+                Some(_),
+                Some(first),
+            ) => Some(match miss {
+                None => Order::Cross,
+                Some(hint) => hint.next(first, self).unwrap_or(Order::Restore),
+            }),
+            _ => None,
+        };
+        // Only the two-step side changes its two backups. The one-step
+        // side uses [measured, +1, +2] in both schedules.
+        if order == Some(Order::Aligned) && self.reason == Evidence::RemoteMeasured {
+            targets.swap(1, 2);
+        }
+        Plan { targets, order }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,5 +877,153 @@ mod tests {
                 [Some(second.local), None, None]
             );
         }
+    }
+
+    fn failure_pair(d: i16, e: i16) -> (Sample, Miss, Miss) {
+        let first = mk(38000, 47000, 28005);
+        let second = shifted(first, d, e, 1, 2);
+        let fail = |a: Sample, b: Sample, u, v| {
+            let decision = again(initial(a, u, v), b, Mode::Hybrid);
+            let plan = decision.plan(Mode::Hybrid, b, Some(true), Some(a), None);
+            assert_eq!(plan.order, Some(Order::Cross));
+            Miss::after(b, decision, plan).unwrap()
+        };
+        (
+            second,
+            fail(first, second, d, e),
+            fail(flip(first), flip(second), e, d),
+        )
+    }
+
+    #[test]
+    fn one_sided_switch_uses_both_real_gaps_and_never_changes_first_choice() {
+        for d in (-8..=8).filter(|k| *k != 0) {
+            for e in (-8..=8).filter(|k| *k != 0) {
+                let (last, left, right) = failure_pair(d, e);
+                for u in 1..=4 {
+                    for v in 1..=4 {
+                        let first = shifted(last, d, e, u, v);
+                        let second = shifted(first, d, e, 1, 2);
+                        for (a, b, x, y, miss, changed) in [
+                            (first, second, d, e, left, false),
+                            (flip(first), flip(second), e, d, right, true),
+                        ] {
+                            assert_eq!(miss.offer(None, a.bound, a.local), Some(x.into()));
+                            let old = initial(a, x, y);
+                            assert_eq!(miss.offer(Some(old), b.bound, b.local), Some(x.into()));
+                            let now = again(old, b, Mode::Hybrid);
+                            let base = now.targets(Mode::Hybrid, b, Some(true));
+                            let plan = now.plan(Mode::Hybrid, b, Some(true), Some(a), Some(miss));
+                            let align = u + v <= 6;
+                            assert_eq!(
+                                plan.order,
+                                Some(if align {
+                                    Order::Aligned
+                                } else {
+                                    Order::Restore
+                                })
+                            );
+                            let mut wanted = base;
+                            if align && changed {
+                                wanted.swap(1, 2);
+                            }
+                            assert_eq!(plan.targets, wanted);
+                            assert_eq!(plan.targets[0], Some(b.remote));
+                            assert_eq!(Miss::after(b, now, plan).is_some(), align);
+                            for marker in [None, Some(false)] {
+                                let plain = now.plan(Mode::Hybrid, b, marker, Some(a), Some(miss));
+                                assert_eq!(plain.order, None);
+                                assert_eq!(plain.targets, now.targets(Mode::Hybrid, b, marker));
+                                assert!(Miss::after(b, now, plain).is_none());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stale_history_gap_exit_or_changed_stride_cannot_reuse_a_miss() {
+        let (last, miss, _) = failure_pair(3, -5);
+        let a = shifted(last, 3, -5, 2, 4);
+        let b = shifted(a, 3, -5, 1, 2);
+        assert!(miss.offer(None, last.bound, a.local).is_none());
+        assert!(miss.offer(None, 0, a.local).is_none());
+        for local in [
+            last.local,
+            project(last.local, -3).unwrap(),
+            project(last.local, 4).unwrap(),
+            project(last.local, 15).unwrap(),
+            ep(3, a.local.port()),
+            ep(1, 1023),
+        ] {
+            assert!(miss.offer(None, a.bound, local).is_none());
+        }
+        let prior = initial(a, 3, -5);
+        for age in [2, 25] {
+            assert!(
+                miss.offer(
+                    Some(Prior {
+                        age: Duration::from_secs(age),
+                        ..prior
+                    }),
+                    b.bound,
+                    b.local
+                )
+                .is_none()
+            );
+        }
+        for bad in [
+            Prior {
+                agreed: None,
+                ..prior
+            },
+            initial(a, 2, -5),
+            initial(a, 3, -4),
+            Prior {
+                sample: Sample {
+                    remote: ep(4, a.remote.port()),
+                    ..a
+                },
+                ..prior
+            },
+        ] {
+            assert!(miss.offer(Some(bad), b.bound, b.local).is_none());
+        }
+        assert!(
+            miss.offer(Some(prior), b.bound, project(a.local, 6).unwrap())
+                .is_none()
+        );
+        assert!(miss.offer(Some(prior), a.bound, b.local).is_none());
+        assert!(miss.offer(Some(prior), last.bound, b.local).is_none());
+        assert!(miss.offer(Some(prior), b.bound, ep(1, 65535)).is_none());
+        for (port, d) in [(65535, 1), (1024, -1)] {
+            let f = mk((i32::from(port) - 4 * d) as u16, 38004, 22200);
+            let s = shifted(f, d as i16, 1, 1, 2);
+            let q = again(initial(f, d as i16, 1), s, Mode::Hybrid);
+            let hint =
+                Miss::after(s, q, q.plan(Mode::Hybrid, s, Some(true), Some(f), None)).unwrap();
+            assert!(hint.offer(None, 22202, ep(1, port)).is_none());
+        }
+    }
+
+    #[test]
+    fn aligned_failure_restores_the_accepted_order_once_then_forgets() {
+        let (last, _, b) = failure_pair(4, -2);
+        let first = shifted(flip(last), -2, 4, 4, 2);
+        let second = shifted(first, -2, 4, 2, 1);
+        let d = again(initial(first, -2, 4), second, Mode::Hybrid);
+        let plan = d.plan(Mode::Hybrid, second, Some(true), Some(first), Some(b));
+        assert_eq!(plan.order, Some(Order::Aligned));
+        assert_eq!(plan.targets[1], project(second.remote, 4));
+        let after = Miss::after(second, d, plan).unwrap();
+        let next = shifted(second, -2, 4, 4, 2);
+        let last = shifted(next, -2, 4, 2, 1);
+        let d = again(initial(next, -2, 4), last, Mode::Hybrid);
+        let plan = d.plan(Mode::Hybrid, last, Some(true), Some(next), Some(after));
+        assert_eq!(plan.order, Some(Order::Restore));
+        assert_eq!(plan.targets, d.targets(Mode::Hybrid, last, Some(true)));
+        assert!(Miss::after(last, d, plan).is_none());
     }
 }
