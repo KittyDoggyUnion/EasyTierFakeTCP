@@ -206,6 +206,25 @@ where
         self.tid_to_socket.get_mut(&tid)?.sockets.pop()
     }
 
+    // A response on a different address still has a chance to validate
+    // against the advertised endpoint. Do not let a backlog of those
+    // unconfirmed hits occupy both handshake slots before a matching hit.
+    pub(super) fn take_predicted(
+        &self,
+        tid: u32,
+        expected: SocketAddr,
+    ) -> Option<PunchedUdpSocket<R::Socket>> {
+        let mut entry = self.tid_to_socket.get_mut(&tid)?;
+        let sockets = &mut entry.sockets;
+        let confirmed = sockets
+            .iter()
+            .rposition(|hit| hit.remote_addr.ip() == expected.ip() && hit.remote_addr.port() != 0);
+        match confirmed {
+            Some(i) => Some(sockets.remove(i)),
+            None => sockets.pop(),
+        }
+    }
+
     pub(super) fn observe_predicted_tid(&self, tid: u32) -> Arc<tokio::sync::Notify> {
         let mut entry = self.tid_to_socket.entry(tid).or_default();
         entry.arrival.get_or_insert_with(Default::default).clone()

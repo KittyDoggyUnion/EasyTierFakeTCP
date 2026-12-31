@@ -605,6 +605,7 @@ pub(super) fn select(
         .map(|port| (port, f.fresh_exits()));
     if !persistent.is_empty() || fresh.as_ref().is_some_and(|(_, ips)| !ips.is_empty()) {
         out.cap = 7;
+        let fixed = out.windows.len().max(1);
         for (i, p) in persistent {
             out.push(i, u32::from(p), 1);
         }
@@ -612,6 +613,21 @@ pub(super) fn select(
             for ip in ips {
                 out.push(ip, u32::from(p), 1);
             }
+        }
+        // Preserve the original prediction prefix and first dial. A second
+        // independently witnessed exit should have a turn before duplicates
+        // of the same preserved path. Only permute already accepted windows.
+        let mut next = fixed;
+        while next < out.windows.len() {
+            let (prefix, rest) = out.windows.split_at_mut(next);
+            let Some(i) = rest
+                .iter()
+                .position(|w| prefix.iter().all(|p| p.ip != w.ip))
+            else {
+                break;
+            };
+            rest[..=i].rotate_right(1);
+            next += 1;
         }
         return out.windows;
     }

@@ -1126,14 +1126,17 @@ where
             && route.kind == super::paired::Kind::Interleaved
         {
             // Leave room for the reply in the original two-second RPC.
-            let (anchor, choice) = super::paired::measured_target(
-                &self.common.runtime,
-                self.common.stun.as_ref(),
-                route,
-                Duration::from_millis(1500),
-            )
-            .await?
-            .context("no matching responder sequence")?;
+            let super::paired::Measurement::Target(anchor, choice) =
+                super::paired::measured_target(
+                    &self.common.runtime,
+                    self.common.stun.as_ref(),
+                    route,
+                    Duration::from_millis(1500),
+                )
+                .await?
+            else {
+                anyhow::bail!("no matching responder sequence");
+            };
             (anchor, Some(u32::from(choice)))
         } else {
             (

@@ -1,4 +1,4 @@
-//! Evidence for two persistent, alternating UDP port sequences.
+//! Evidence for alternating UDP port sequences and a verified mixed-pair stride.
 //! Only ordered local batches and the current measured address enter this model.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -259,6 +259,46 @@ pub(super) fn select(
     };
     port(base + jump)
 }
+// Fallback only for a Mixed initiator. A directionally ordered sequence
+// can be classified as hard simply because the first STUN span exceeded 15.
+// Require all batches, a new anchor and evidence against a fixed pool per
+// destination. No order is assumed between simultaneous probe replies.
+pub(super) fn single_track(
+    samples: &[Sample],
+    current: SocketAddr,
+    now_ms: u64,
+    slots: u16,
+) -> Option<u16> {
+    if slots < 2 || samples.iter().any(|s| s.mapped.ip() != current.ip()) {
+        return None;
+    }
+    let rows = prepare(samples, current, now_ms)?;
+    let n = rows.len() / BATCHES;
+    if !(2..=3).contains(&n) || rows.len() != n * BATCHES {
+        return None;
+    }
+    let mut ranks = BTreeMap::<SocketAddr, BTreeSet<usize>>::new();
+    for (batch, group) in rows.chunks_exact(n).enumerate() {
+        // prepare() sorts equal-time observations by mapped address.
+        for (rank, item) in group.iter().enumerate() {
+            if item.batch != batch || item.socket != batch || item.at_ms != group[0].at_ms {
+                return None;
+            }
+            ranks.entry(item.target).or_default().insert(rank);
+        }
+    }
+    if ranks.len() != n || ranks.values().any(|seen| seen.len() < 2) {
+        return None;
+    }
+    let fit = progress(&rows)?;
+    let base = i32::from(current.port());
+    if fit.excess != 0 || fit.last + fit.step != base {
+        return None;
+    }
+    // Leave margin in the existing array for minor allocation jitter.
+    port(base + fit.step * i32::from(slots / 2))
+}
+
 pub(super) const BATCHES: usize = 8;
 
 #[cfg(test)]
@@ -291,6 +331,88 @@ mod tests {
             mapping(BATCHES * n),
         )
     }
+    fn linear(n: usize, step: i32, rotate: bool) -> (Vec<Sample>, SocketAddr) {
+        let mapping = |i: usize| addr((30000 + step * i as i32) as u16);
+        let rows = (0..BATCHES * n)
+            .map(|i| {
+                let batch = i / n;
+                let target = if rotate { (i + batch) % n } else { i % n };
+                Sample {
+                    batch,
+                    socket: batch,
+                    target: ([192, 0, 2, 10 + target as u8], 3478).into(),
+                    mapped: mapping(i),
+                    at_ms: 20 * batch as u64,
+                }
+            })
+            .collect();
+        (rows, mapping(BATCHES * n))
+    }
+
+    #[test]
+    fn mixed_monotone_uses_a_verified_anchor_and_preserves_direction() {
+        for n in [2, 3] {
+            for step in (-32..=32).filter(|s| *s != 0) {
+                let (mut rows, base) = linear(n, step, true);
+                assert_eq!(select(&rows, base, 200, 25), None);
+                let expected = Some((i32::from(base.port()) + step * 12) as u16);
+                assert_eq!(single_track(&rows, base, 200, 25), expected);
+                rows.reverse();
+                assert_eq!(single_track(&rows, base, 200, 25), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_monotone_refuses_partial_pinned_stale_or_changed_mappings() {
+        for n in [2, 3] {
+            for step in [-11, 9] {
+                let (rows, base) = linear(n, step, true);
+                let bad = |x: &[Sample]| assert_eq!(single_track(x, base, 200, 25), None);
+                bad(&linear(n, step, false).0);
+                bad(&rows[..rows.len() - 1]);
+                assert_eq!(single_track(&rows, base, 6000, 25), None);
+                assert_eq!(single_track(&rows, addr(base.port() + 1), 200, 25), None);
+                for i in 0..rows.len() {
+                    let mut v = rows.clone();
+                    v[i].mapped.set_ip("198.18.2.3".parse().unwrap());
+                    bad(&v);
+                    let mut v = rows.clone();
+                    v[i].mapped = addr(v[i].mapped.port() + 1);
+                    bad(&v);
+                }
+                let mut changed = rows.clone();
+                changed[6].mapped = changed[5].mapped;
+                bad(&changed);
+                let mut changed = rows.clone();
+                changed[3].target = ([192, 0, 2, 77], 3478).into();
+                bad(&changed);
+                let mut changed = rows.clone();
+                changed[2].socket = 99;
+                bad(&changed);
+            }
+        }
+        for step in [-33, 0, 33] {
+            let (rows, base) = linear(3, step, true);
+            assert_eq!(single_track(&rows, base, 200, 25), None);
+        }
+    }
+
+    #[test]
+    fn mixed_never_wraps_or_substitutes_an_interleaved_track() {
+        for (step, anchor) in [(10, 65530), (-10, 1030)] {
+            let (mut rows, _) = linear(3, step, true);
+            let count = rows.len() as i32;
+            for (i, row) in rows.iter_mut().enumerate() {
+                row.mapped = addr((anchor - (count - i as i32) * step) as u16);
+            }
+            assert_eq!(single_track(&rows, addr(anchor as u16), 200, 25), None);
+        }
+        let (rows, base) = observations(1, 2, -3, 3);
+        assert!(select(&rows, base, 200, 25).is_some());
+        assert_eq!(single_track(&rows, base, 200, 25), None);
+    }
+
     #[test]
     fn both_orders_and_directions_use_one_landing_inside_the_original_window() {
         for phase in 0..2 {

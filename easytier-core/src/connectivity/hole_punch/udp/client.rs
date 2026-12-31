@@ -228,6 +228,34 @@ enum WindowPhase {
     Finished(Instant),
 }
 
+// Recheck the live policy at async boundaries. Generation checks on the
+// history ticket alone cannot detect a peer-specific rule or a new session.
+fn prediction_active<R: UdpHolePunchRuntime>(runtime: &R, peer: PeerId) -> bool {
+    runtime.enhanced_punch(peer) && !runtime.paired_connected(peer)
+}
+
+// Use the same successful UDP measurement as the history ticket. No
+// extra STUN request or timer: read the local collector at work boundaries.
+fn probe_stamp(stun: &dyn StunInfoProvider) -> Option<i64> {
+    let probe = stun.get_stun_info().udp_probe?;
+    (probe.observed_at > 0
+        && probe.last_success_at == probe.observed_at
+        && probe.state() == crate::proto::common::nat_probe::State::Success)
+        .then_some(probe.observed_at)
+}
+
+#[derive(Clone)]
+struct ProbeGuard {
+    stun: Arc<dyn StunInfoProvider>,
+    at: i64,
+}
+
+impl ProbeGuard {
+    fn stale(&self) -> bool {
+        probe_stamp(self.stun.as_ref()) != Some(self.at)
+    }
+}
+
 enum Priming {
     Standard,
     KeepAlive,
@@ -235,6 +263,7 @@ enum Priming {
         progress: tokio::sync::watch::Receiver<WindowPhase>,
         arrival: Arc<tokio::sync::Notify>,
         remaining_copies: u8,
+        guard: Option<ProbeGuard>,
     },
 }
 
@@ -256,18 +285,34 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
     let mut pending = FuturesUnordered::new();
     let mut validating = FuturesUnordered::new();
     let mut ready = None;
-    let (keep_priming, mut progress, arrival, mut copies) = match mode {
-        Priming::Standard => (false, None, None, 3),
-        Priming::KeepAlive => (true, None, None, 3),
+    let (keep_priming, mut progress, arrival, mut copies, guard) = match mode {
+        Priming::Standard => (false, None, None, 3, None),
+        Priming::KeepAlive => (true, None, None, 3, None),
         Priming::Predicted {
             progress,
             arrival,
             remaining_copies,
-        } => (false, Some(progress), Some(arrival), remaining_copies),
+            guard,
+        } => (
+            false,
+            Some(progress),
+            Some(arrival),
+            remaining_copies,
+            guard,
+        ),
     };
     let interval = Duration::from_millis(if keep_priming { 100 } else { 200 });
     let mut next_send = Instant::now();
     loop {
+        // Do not drop a transport handoff that has already started. A new
+        // admission, however, still needs the original permission.
+        if arrival.is_some()
+            && validating.is_empty()
+            && (!prediction_active(runtime.as_ref(), admission.peer)
+                || guard.as_ref().is_some_and(ProbeGuard::stale))
+        {
+            return Ok(SymPunchResult::Pending(None));
+        }
         let phase = progress.as_mut().map(|p| *p.borrow_and_update());
         let priming = matches!(phase, Some(WindowPhase::FirstPass));
         // The one-second tail starts when the final RPC finishes, not when
@@ -291,9 +336,12 @@ async fn confirm_candidates<R: UdpHolePunchRuntime>(
         // Admission and an in-flight UDP handshake share the same two slots.
         // The receive task stays registered while the first peer is checked.
         while active && pending.len() + validating.len() + usize::from(ready.is_some()) < 2 {
-            let Some(hit) = array.try_fetch_punched_socket(tid) else {
-                break;
+            let candidate = if arrival.is_some() {
+                array.take_predicted(tid, remote)
+            } else {
+                array.try_fetch_punched_socket(tid)
             };
+            let Some(hit) = candidate else { break };
             candidate_hit();
             // Only a validated transaction from the expected address may
             // refine its port. Cross-address changes still require the
@@ -449,18 +497,11 @@ where
         let mut servers = servers.to_vec();
         servers.sort_unstable();
         servers.dedup();
-        let probe = self.stun.get_stun_info().udp_probe?;
-        if probe.observed_at <= 0
-            || probe.last_success_at != probe.observed_at
-            || probe.state() != crate::proto::common::nat_probe::State::Success
-        {
-            return None;
-        }
         Some(super::history::Network {
             source,
             servers,
             context: self.runtime.socket_context(),
-            probe_at: probe.observed_at,
+            probe_at: probe_stamp(self.stun.as_ref())?,
         })
     }
 
@@ -551,7 +592,10 @@ where
                 return;
             }
             let current = self.network_key(&servers).await;
-            if ticket.finish(current.as_ref(), &frame).is_some() {
+            if self.runtime.paired_allowed(peer)
+                && prediction_active(self.runtime.as_ref(), peer)
+                && ticket.finish(current.as_ref(), &frame).is_some()
+            {
                 tracing::debug!(samples = frame.data.len(), "UDP backoff sampling finished");
             }
         }
@@ -574,6 +618,9 @@ where
         }
         let (prior, probe_at) = if let Some(ticket) = ticket {
             let current = self.network_key(servers).await;
+            if !prediction_active(self.runtime.as_ref(), dst_peer_id) {
+                return Ok(SymPunchResult::Pending(None));
+            }
             let Some(history) = ticket.finish(current.as_ref(), &frame) else {
                 // A route or config change invalidates even this round's measurements.
                 return Ok(SymPunchResult::Pending(None));
@@ -608,6 +655,9 @@ where
         } else {
             None
         };
+        if !prediction_active(self.runtime.as_ref(), dst_peer_id) {
+            return Ok(SymPunchResult::Pending(None));
+        }
         let allowed = probe_at
             .filter(|_| !prior.is_empty())
             .map(|stamp| self.stun.udp_prediction_egresses(stamp))
@@ -641,7 +691,7 @@ where
             array.add_new_socket(socket).await?;
         }
         strategy("udp_predicted_window");
-        self.punch_port_windows(admission, &array, remote, windows, original.len())
+        self.punch_port_windows(admission, &array, remote, windows, original.len(), probe_at)
             .await
     }
 
@@ -652,18 +702,30 @@ where
         remote: SocketAddr,
         windows: Vec<PortWindow>,
         original: usize,
+        probe_at: Option<i64>,
     ) -> anyhow::Result<SymPunchResult> {
         let dst_peer_id = admission.peer;
         if windows.is_empty() {
             return Ok(SymPunchResult::Pending(None));
         }
         let tid = rand::random();
+        let guard = probe_at.map(|at| ProbeGuard {
+            stun: self.stun.clone(),
+            at,
+        });
+        if !prediction_active(self.runtime.as_ref(), dst_peer_id)
+            || guard.as_ref().is_some_and(ProbeGuard::stale)
+        {
+            return Ok(SymPunchResult::Pending(None));
+        }
         let arrival = array.observe_predicted_tid(tid);
         defer! { array.remove_interest_tid(tid); }
         // A lost reply must not use up another uplink's turn or delay local probes.
         let window_timeout = PORT_WINDOW_PRIMING_GRACE / original.max(1) as u32;
         let send_windows = {
+            let guard = guard.clone();
             let signaling = self.signaling.clone();
+            let runtime = self.runtime.clone();
             async move |windows: &[PortWindow]| {
                 let pass_start = Instant::now();
                 for (
@@ -676,6 +738,11 @@ where
                     },
                 ) in windows.iter().enumerate()
                 {
+                    if !prediction_active(runtime.as_ref(), dst_peer_id)
+                        || guard.as_ref().is_some_and(ProbeGuard::stale)
+                    {
+                        break;
+                    }
                     // New windows share only the unused part of the previous budget.
                     let window_timeout = if index < original {
                         window_timeout
@@ -719,6 +786,7 @@ where
             progress,
             arrival,
             remaining_copies,
+            guard,
         };
         let punch_task = AbortOnDropHandle::new(tokio::spawn(async move {
             send_windows(&windows).await;
@@ -941,6 +1009,7 @@ where
         };
         if !servers.is_empty() {
             stage("sample_mappings");
+            let stamp = probe_stamp(self.stun.as_ref());
             let attempt =
                 self.punch_predicted_ports(dst_peer_id, remote_mapped_addr, &servers, admission);
             match timeout(PORT_PREDICTION_TIMEOUT, attempt).await {
@@ -956,11 +1025,30 @@ where
                 Ok(Err(error)) => tracing::debug!(?error, "sampled UDP punch unavailable"),
                 Err(_) => tracing::debug!("sampled UDP punch timed out"),
             }
+            // A changed path needs its own listener and transaction. A
+            // normal miss on the same path retains the old random fallback.
+            if stamp.is_some() && stamp != probe_stamp(self.stun.as_ref()) {
+                return Ok(SymPunchResult::Pending(None));
+            }
+        }
+        // A normal prediction miss still falls through to the existing
+        // random attempt. A cancelled round must not start another array.
+        if enhanced
+            && my_nat_info.is_hard_sym()
+            && !prediction_active(self.runtime.as_ref(), dst_peer_id)
+        {
+            return Ok(SymPunchResult::Pending(None));
         }
         let udp_array = match prepared {
             Some(array) => array,
             None => self.prepare_udp_array().await?,
         };
+        if enhanced
+            && my_nat_info.is_hard_sym()
+            && !prediction_active(self.runtime.as_ref(), dst_peer_id)
+        {
+            return Ok(SymPunchResult::Pending(None));
+        }
         let stun_info = self.stun.get_stun_info();
         let public_ips: Vec<Ipv4Addr> = stun_info
             .public_ip
@@ -1127,20 +1215,23 @@ where
         if !route.initiator {
             return Ok(PairedResult::Stop);
         }
-        let Some((base, local_port)) = paired::measured_target(
+        let measured = paired::measured_target(
             &self.runtime,
             self.stun.as_ref(),
             route,
             PORT_PREDICTION_TIMEOUT,
         )
-        .await?
-        else {
+        .await?;
+        if matches!(measured, paired::Measurement::Stop) {
             tracing::debug!(peer, "paired UDP no stable sequence");
             return Ok(PairedResult::Stop);
-        };
+        }
         if self.runtime.paired_route(peer).await != Some(route) {
             return Ok(PairedResult::Stop);
         }
+        let paired::Measurement::Target(base, local_port) = measured else {
+            return Ok(PairedResult::Retry);
+        };
         let array = UdpSocketArray::new_with_context(
             UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM,
             self.runtime.clone(),
@@ -1499,6 +1590,9 @@ mod tests {
     }
 
     struct MockRuntime {
+        revoke_on_recheck: bool,
+        revoked: AtomicBool,
+        connected: AtomicBool,
         fresh_port: Option<u16>,
         legacy: bool,
         bind_count: AtomicUsize,
@@ -1513,6 +1607,9 @@ mod tests {
         fn new() -> Self {
             Self {
                 legacy: false,
+                revoke_on_recheck: false,
+                revoked: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
                 fresh_port: None,
                 bind_count: AtomicUsize::new(0),
                 resolve_count: AtomicUsize::new(0),
@@ -1527,12 +1624,16 @@ mod tests {
     #[async_trait]
     impl UdpHolePunchRuntime for MockRuntime {
         fn paired_allowed(&self, peer: PeerId) -> bool {
-            !self.legacy && matches!(peer, 2 | 3)
+            !self.revoked.load(Ordering::Relaxed) && !self.legacy && matches!(peer, 2 | 3)
         }
         fn paired_connected(&self, peer: PeerId) -> bool {
-            peer == 3
+            self.connected.load(Ordering::Relaxed) || peer == 3
         }
         async fn prediction_source(&self, server: SocketAddr) -> Option<Ipv4Addr> {
+            if self.revoke_on_recheck && self.bind_count.load(Ordering::Relaxed) >= 8 {
+                // The route lookup itself is async. A policy update may land here.
+                self.revoked.store(true, Ordering::Relaxed);
+            }
             Some(
                 if server.ip() == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 250)) {
                     Ipv4Addr::new(10, 0, 0, 2)
@@ -1542,7 +1643,7 @@ mod tests {
             )
         }
         fn enhanced_punch(&self, _: PeerId) -> bool {
-            !self.legacy
+            !self.legacy && !self.revoked.load(Ordering::Relaxed)
         }
         type Socket = MockSocket;
 
@@ -1616,6 +1717,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockStunInfoProvider {
+        generation: AtomicUsize,
         port_mapping_count: AtomicUsize,
         prediction_server: Option<SocketAddr>,
         second: Option<SocketAddr>,
@@ -1634,8 +1736,8 @@ mod tests {
             StunInfo {
                 public_ip: vec!["127.0.0.1".to_string()],
                 udp_probe: self.second.map(|_| crate::proto::common::NatProbe {
-                    observed_at: 42,
-                    last_success_at: 42,
+                    observed_at: 42 + self.generation.load(Ordering::Relaxed) as i64,
+                    last_success_at: 42 + self.generation.load(Ordering::Relaxed) as i64,
                     state: crate::proto::common::nat_probe::State::Success as i32,
                     ..Default::default()
                 }),
@@ -1974,6 +2076,7 @@ mod tests {
                 remote,
                 windows,
                 4,
+                None,
             ),
         )
         .await
@@ -2823,6 +2926,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn predicted_queue_uses_same_ip_before_two_unconfirmed_cross_ip_hits() {
+        let rt = Arc::new(MockRuntime::new());
+        let array = UdpSocketArray::new_with_context(3, rt.clone(), rt.socket_context());
+        array.start().await.unwrap();
+        let tid = 701;
+        let arrived = array.observe_predicted_tid(tid);
+        let remote = SocketAddr::from(([192, 0, 2, 1], 49001));
+        let pkt = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
+        // All three arrive before the first handshake. Only the same-IP source
+        // answers the mock handshake. The other two must never redirect it.
+        for i in 0..3 {
+            let socket = rt.sockets.lock().unwrap()[i].upgrade().unwrap();
+            let addr = SocketAddr::from(([192, 0, 2, 1 + i as u8], 47000 + i as u16));
+            if i > 0 {
+                socket.drop_syn_packets.store(100, Ordering::Relaxed);
+            }
+            socket
+                .incoming
+                .lock()
+                .unwrap()
+                .push_back((pkt.to_vec(), addr));
+            socket.incoming_notify.notify_one();
+            timeout(Duration::from_secs(1), arrived.notified())
+                .await
+                .unwrap();
+        }
+        let (_tx, progress) = tokio::sync::watch::channel(WindowPhase::Primed);
+        let sink = Admission::default();
+        let result = timeout(
+            Duration::from_millis(500),
+            confirm_candidates(
+                &rt,
+                &array,
+                &pkt,
+                tid,
+                remote,
+                || true,
+                Priming::Predicted {
+                    progress,
+                    arrival: arrived,
+                    remaining_copies: 2,
+                    guard: None,
+                },
+                PeerAdmission {
+                    peer: 2,
+                    sink: &sink,
+                },
+            ),
+        )
+        .await;
+        assert!(matches!(result, Ok(Ok(SymPunchResult::Admitted))));
+        assert_eq!(sink.accepted_port.load(Ordering::Relaxed), 47000);
+        array.remove_interest_tid(tid);
+        drop(array);
+        assert_candidates_released(&rt).await;
+    }
+
+    #[tokio::test]
     async fn unexpected_source_ip_cannot_redirect_the_session_to_a_new_port() {
         let runtime = Arc::new(MockRuntime::new());
         let client = UdpBothEasySymPunchClient::new(
@@ -3031,6 +3192,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_during_warm_route_lookup_cannot_refresh_history() {
+        let (rt, signal, mut client) = adaptive_client(MockRuntime {
+            revoke_on_recheck: true,
+            ..MockRuntime::new()
+        });
+        client.origin = Instant::now() - Duration::from_secs(4);
+        let key = client.network_key(&routes()).await.unwrap();
+        let first = super::super::adaptive::Frame {
+            start: 0,
+            end: 100,
+            data: vec![super::super::adaptive::Sample {
+                slot: 0,
+                batch: 0,
+                local: 15000,
+                target: routes()[0],
+                ip: Ipv4Addr::LOCALHOST,
+                port: 55555,
+                sent: 0,
+            }],
+        };
+        client
+            .history
+            .begin(key.clone(), 0, false)
+            .unwrap()
+            .finish(Some(&key), &first)
+            .unwrap();
+        client.supplement(2).await;
+        assert!(rt.revoked.load(Ordering::Relaxed));
+        assert_candidates_released(&rt).await;
+        assert!(signal.easy_requests.lock().await.is_empty());
+        let start = client.now_ms() + 1;
+        let history = client
+            .history
+            .begin(key.clone(), start, false)
+            .unwrap()
+            .finish(
+                Some(&key),
+                &super::super::adaptive::Frame {
+                    start,
+                    end: start + 1,
+                    data: Vec::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            history.len(),
+            1,
+            "only the earlier valid frame should remain"
+        );
+    }
+
+    #[tokio::test]
+    async fn changed_udp_generation_during_first_rpc_does_not_emit_stale_windows() {
+        let rt = Arc::new(MockRuntime::new());
+        let mut signal = RecordingSignaling::new(1);
+        signal.stalled_ports = vec![10007];
+        let signal = Arc::new(signal);
+        let stun = Arc::new(MockStunInfoProvider {
+            prediction_server: Some(routes()[0]),
+            second: Some(routes()[1]),
+            ..Default::default()
+        });
+        let client = UdpSymToConePunchClient::new(rt.clone(), signal.clone(), stun.clone());
+        client.set_try_direct_connect(false);
+        let sink = Admission::default();
+        let mut cursor = 0;
+        let attempt = client.punch_and_admit(2, 1, &mut cursor, NatType::Symmetric.into(), &sink);
+        let switch = async {
+            while signal.easy_requests.lock().await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            stun.generation.fetch_add(1, Ordering::Relaxed);
+        };
+        let _ = timeout(Duration::from_secs(8), async {
+            tokio::join!(attempt, switch)
+        })
+        .await
+        .unwrap();
+        let predicted = signal.easy_requests.lock().await.len();
+        let random = signal.hard_requests.lock().await.len();
+        assert_eq!((predicted, random), (1, 0));
+        assert_candidates_released(&rt).await;
+    }
+
+    #[tokio::test]
+    async fn revoke_during_primary_route_lookup_blocks_stale_rpc_and_fallback() {
+        let (rt, signal, client) = adaptive_client(MockRuntime {
+            revoke_on_recheck: true,
+            ..MockRuntime::new()
+        });
+        let sink = Admission::default();
+        let _ = client
+            .punch_and_admit(
+                2,
+                1,
+                &mut 0,
+                UdpNatType::HardSymmetric(crate::proto::common::NatType::Symmetric),
+                &sink,
+            )
+            .await;
+        assert!(rt.revoked.load(Ordering::Relaxed));
+        let predicted = signal.easy_requests.lock().await.len();
+        let random = signal.hard_requests.lock().await.len();
+        assert_eq!((predicted, random), (0, 0));
+        assert_eq!(rt.bind_count.load(Ordering::Relaxed), 8);
+        assert_candidates_released(&rt).await;
+    }
+
+    #[tokio::test]
+    async fn window_rechecks_policy_and_connected_peer_after_a_stalled_rpc() {
+        for connected in [true, false] {
+            let rt = Arc::new(MockRuntime::new());
+            let mut signal = RecordingSignaling::new(1);
+            signal.stalled_ports = vec![4000];
+            let signal = Arc::new(signal);
+            let client = UdpSymToConePunchClient::new(
+                rt.clone(),
+                signal.clone(),
+                Arc::new(MockStunInfoProvider::default()),
+            );
+            let array = UdpSocketArray::new_with_context(1, rt.clone(), rt.socket_context());
+            array.start().await.unwrap();
+            let remote = SocketAddr::from(([127, 0, 0, 1], 50000));
+            let windows = [4000, 5000]
+                .into_iter()
+                .map(|base| PortWindow {
+                    ip: Ipv4Addr::LOCALHOST,
+                    base,
+                    count: 16,
+                    incremental: true,
+                })
+                .collect();
+            let sink = Admission::default();
+            let attempt = client.punch_port_windows(
+                PeerAdmission {
+                    peer: 2,
+                    sink: &sink,
+                },
+                &array,
+                remote,
+                windows,
+                2,
+                None,
+            );
+            let change = async {
+                while signal.easy_requests.lock().await.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                if connected {
+                    rt.connected.store(true, Ordering::Relaxed);
+                } else {
+                    rt.revoked.store(true, Ordering::Relaxed);
+                }
+            };
+            let (result, _) = timeout(Duration::from_secs(5), async {
+                tokio::join!(attempt, change)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Ok(SymPunchResult::Pending(None))));
+            assert_eq!(signal.easy_requests.lock().await.len(), 1);
+            drop(array);
+            assert_candidates_released(&rt).await;
+        }
+    }
+
+    #[tokio::test]
     async fn warm_probes_drop_sockets_without_rpc_and_stop_on_preservation() {
         let (rt, signal, mut client) = adaptive_client(MockRuntime::new());
         client.origin = Instant::now() - Duration::from_secs(4);
@@ -3122,6 +3450,7 @@ mod tests {
             remote,
             windows,
             2,
+            None,
         );
         tokio::pin!(attempt);
         let observe = async {
@@ -3200,6 +3529,7 @@ mod tests {
             remote,
             windows,
             1,
+            None,
         );
         let inject = async {
             let tid = loop {
@@ -3282,6 +3612,7 @@ mod tests {
                 remote,
                 windows,
                 2,
+                None,
             );
             tokio::pin!(run);
             tokio::time::timeout(Duration::from_secs(1), async {

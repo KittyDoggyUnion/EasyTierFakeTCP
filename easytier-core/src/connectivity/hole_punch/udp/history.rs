@@ -36,6 +36,9 @@ impl Network {
 struct State {
     key: Option<Network>,
     serial: u64,
+    // A quiet reflector set is not a firewall verdict. This affects only
+    // speculative work between ordinary attempts on this exact path.
+    silent_primaries: u8,
     active: Option<u64>,
     preempt: Option<tokio::sync::oneshot::Sender<()>>,
     frames: VecDeque<Frame>,
@@ -45,6 +48,7 @@ struct State {
 impl State {
     fn reset(&mut self, key: Option<Network>) {
         self.key = key;
+        self.silent_primaries = 0;
         self.active = None;
         self.preempt = None;
         self.frames.clear();
@@ -85,6 +89,7 @@ impl History {
             // target and mapped-IP evidence for each reused frame.
             if state.key.as_ref().is_some_and(|old| old.same_path(&key)) {
                 state.key = Some(key);
+                state.silent_primaries = 0;
             } else {
                 state.reset(Some(key));
             }
@@ -93,6 +98,7 @@ impl History {
         if background
             && (state.active.is_some()
                 || state.frames.is_empty()
+                || state.silent_primaries >= 2
                 || state.starts.len() >= RESERVATIONS
                 || state
                     .starts
@@ -169,7 +175,12 @@ impl Ticket<'_> {
             .filter(|f| f.end <= frame.start)
             .cloned()
             .collect();
-        if !frame.data.is_empty() {
+        if frame.data.is_empty() {
+            if self.cancelled.is_none() && key.is_some_and(|k| k.servers.len() >= 2) {
+                state.silent_primaries = state.silent_primaries.saturating_add(1);
+            }
+        } else {
+            state.silent_primaries = 0;
             if state.frames.len() == ROUNDS {
                 state.frames.pop_front();
             }
@@ -213,6 +224,69 @@ mod tests {
             .finish(Some(&net()), &batch(t))
             .unwrap()
     }
+    #[test]
+    fn only_consecutive_empty_foreground_samples_pause_warming() {
+        let h = History::default();
+        commit(&h, 0);
+        let silent = |t, background| {
+            let mut empty = batch(t);
+            empty.data.clear();
+            h.begin(net(), t, background)
+                .unwrap()
+                .finish(Some(&net()), &empty)
+                .unwrap();
+        };
+        silent(2000, true);
+        silent(4000, false);
+        // A late response from even one server resets the quiet streak.
+        assert!(
+            h.begin(net(), 6000, true)
+                .unwrap()
+                .finish(Some(&net()), &batch(6000))
+                .is_some()
+        );
+        silent(8000, false);
+        assert!(h.begin(net(), 10000, true).is_some());
+
+        let h = History::default();
+        commit(&h, 0);
+        for t in [2000, 4000] {
+            let mut empty = batch(t);
+            empty.data.clear();
+            h.begin(net(), t, false)
+                .unwrap()
+                .finish(Some(&net()), &empty)
+                .unwrap();
+        }
+        assert!(h.begin(net(), 6000, true).is_none());
+        // Neither foreground sampling nor its next successful warm-up is blocked.
+        assert_eq!(commit(&h, 6100).len(), 1);
+        assert!(h.begin(net(), 8100, true).is_some());
+    }
+
+    #[test]
+    fn silence_does_not_cross_reflector_sets_or_count_cancellations() {
+        let h = History::default();
+        commit(&h, 0);
+        drop(h.begin(net(), 2000, false));
+        let mut empty = batch(4000);
+        empty.data.clear();
+        h.begin(net(), 4000, false)
+            .unwrap()
+            .finish(Some(&net()), &empty)
+            .unwrap();
+        assert!(h.begin(net(), 6000, true).is_some());
+        let mut key = net();
+        key.servers[1] = ([192, 0, 2, 77], 3478).into();
+        empty.start = 8000;
+        empty.end = 8100;
+        h.begin(key.clone(), 8000, false)
+            .unwrap()
+            .finish(Some(&key), &empty)
+            .unwrap();
+        assert!(h.begin(key, 10000, true).is_some());
+    }
+
     #[test]
     fn budgets_survive_empty_cancelled_and_reset_samples() {
         let h = History::default();

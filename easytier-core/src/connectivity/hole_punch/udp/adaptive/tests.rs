@@ -102,6 +102,35 @@ fn first_only_preservation_cannot_request_a_fresh_port() {
     assert!(!covers(&select(&f, &[], Some(23111), &[]), exit(1), 23111));
 }
 #[test]
+fn confirmed_second_exit_precedes_duplicate_preserved_candidates() {
+    let mut f = batch(0, 30000, 2, 1);
+    for r in &mut f.data {
+        r.port = r.local;
+    }
+    for t in [2, 3] {
+        let mut next = f.data[..8].to_vec();
+        for r in &mut next {
+            r.target = ([192, 0, 2, t], 3478).into();
+            if t == 3 {
+                r.ip = exit(1);
+            }
+        }
+        f.data.extend(next);
+    }
+    let initial = select(&f, &[], None, &[]);
+    let ws = select(&f, &[], Some(41000), &[]);
+    assert_eq!(initial.len(), 3);
+    assert_eq!(ws.len(), 5);
+    assert_eq!(ws[0], initial[0]);
+    assert_eq!(ws[1].ip, exit(1));
+    assert_eq!(range(&ws[1]), (41000, 41000));
+    assert!(initial.iter().all(|w| ws.contains(w)));
+    assert!(covers(&ws, exit(2), 41000));
+    assert!(ws.iter().all(|w| w.count == 1));
+    validate(&f, &[], Some(41000), &[]);
+}
+
+#[test]
 fn cross_target_preservation_does_not_depend_on_slot_order_or_one_destination() {
     let mut f = batch(0, 30000, 1, 1);
     for r in &mut f.data {

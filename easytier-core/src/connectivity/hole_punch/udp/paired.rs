@@ -142,6 +142,21 @@ impl Route {
     }
 }
 
+pub(super) enum Measurement {
+    Target(SocketAddr, u16),
+    Incomplete,
+    Stop,
+}
+
+// Only a Mixed initiator may use its existing second opportunity after an
+// isolated missing reply. Never combine batches from separate attempts.
+fn partial_stride(samples: &[Sample], expected: usize, received: usize) -> bool {
+    received > 0
+        && received + 1 == expected
+        && samples.len() >= 3 * expected
+        && sequence::progress(samples).is_some_and(|p| p.excess == 0)
+}
+
 // Obtain fresh samples using only the node's configured, responsive STUN
 // servers. Batches are sequential. No order is inferred within a batch.
 pub(super) async fn measured_target<R: UdpHolePunchRuntime>(
@@ -149,7 +164,7 @@ pub(super) async fn measured_target<R: UdpHolePunchRuntime>(
     stun: &dyn StunInfoProvider,
     route: Route,
     limit: Duration,
-) -> anyhow::Result<Option<(SocketAddr, u16)>> {
+) -> anyhow::Result<Measurement> {
     timeout(limit, async {
         let start = Instant::now();
         let mut distinct = BTreeSet::new();
@@ -160,14 +175,15 @@ pub(super) async fn measured_target<R: UdpHolePunchRuntime>(
             .take(3)
             .collect();
         if servers.len() < 2 {
-            return Ok(None);
+            return Ok(Measurement::Stop);
         }
         let context = runtime.socket_context().with_ip_version(IpVersion::V4);
         let mut samples = Vec::with_capacity(sequence::BATCHES * servers.len());
         let mut bindings = Vec::with_capacity(sequence::BATCHES);
+        let mixed = route.initiator && matches!(route.kind, Kind::Mixed(_));
         for batch in 0..sequence::BATCHES {
             if !runtime.paired_allowed(route.peer) {
-                return Ok(None);
+                return Ok(Measurement::Stop);
             }
             let socket = runtime
                 .bind_udp(UdpBindOptions::hole_punch_candidate().with_context(context.clone()))
@@ -177,16 +193,32 @@ pub(super) async fn measured_target<R: UdpHolePunchRuntime>(
             // to distinguish an alternating NAT from per-destination pools.
             if servers.len() == 2 && batch != 0 {
                 servers.swap(0, 1);
+            } else if mixed && batch >= 3 && sequence::motion(&samples).is_some() {
+                // A truly alternating pair has both lanes in each batch,
+                // so it keeps the original order. For a single moving lane,
+                // rotate the targets to expose destination-pinned offsets.
+                servers.rotate_left(1);
             }
             let replies = sample_udp_mappings(socket.clone(), &servers).await;
             bindings.push(socket);
             if replies.len() != servers.len() {
-                return Ok(None);
+                if mixed
+                    && partial_stride(&samples, servers.len(), replies.len())
+                    && replies.iter().all(|(_, addr)| {
+                        addr.ip() == IpAddr::V4(route.local_ip) && sequence::valid(*addr)
+                    })
+                    && runtime.paired_allowed(route.peer)
+                    && !runtime.paired_connected(route.peer)
+                {
+                    tracing::debug!(peer = route.peer, batch, "paired UDP partial stride");
+                    return Ok(Measurement::Incomplete);
+                }
+                return Ok(Measurement::Stop);
             }
             let at_ms = start.elapsed().as_millis() as u64;
             for (target, mapped) in replies {
                 if mapped.ip() != IpAddr::V4(route.local_ip) {
-                    return Ok(None);
+                    return Ok(Measurement::Stop);
                 }
                 samples.push(Sample {
                     batch,
@@ -198,25 +230,32 @@ pub(super) async fn measured_target<R: UdpHolePunchRuntime>(
             }
         }
         if !runtime.paired_allowed(route.peer) {
-            return Ok(None);
+            return Ok(Measurement::Stop);
         }
         let anchor = stun.get_udp_port_mapping(0).await?;
         drop(bindings);
         let age = start.elapsed().as_millis() as u64;
-        let result = sequence::select(
-            &samples,
-            anchor,
-            age,
-            super::client::UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM as u16,
-        );
+        let slots = super::client::UDP_ARRAY_SIZE_FOR_BOTH_EASY_SYM as u16;
+        let strict = sequence::select(&samples, anchor, age, slots);
+        let result = strict.or_else(|| {
+            if mixed {
+                sequence::single_track(&samples, anchor, age, slots)
+            } else {
+                None
+            }
+        });
         tracing::debug!(
             peer = route.peer,
             samples = samples.len(),
             age_ms = age,
             selected = result.is_some(),
+            single_track = strict.is_none() && result.is_some(),
             "paired UDP measurement"
         );
-        Ok(result.map(|port| (anchor, port)))
+        Ok(match result {
+            Some(port) => Measurement::Target(anchor, port),
+            None => Measurement::Stop,
+        })
     })
     .await
     .map_err(|_| anyhow::anyhow!("paired UDP measurement timed out"))?
@@ -229,6 +268,25 @@ mod tests {
     use prost::Message;
     const HERE: Ipv4Addr = Ipv4Addr::new(198, 18, 1, 2);
     const THERE: Ipv4Addr = Ipv4Addr::new(198, 18, 2, 2);
+
+    #[test]
+    fn only_one_missing_response_after_established_motion_can_retry() {
+        let mut samples: Vec<_> = (0..9)
+            .map(|i| Sample {
+                batch: i / 3,
+                socket: i / 3,
+                at_ms: (i / 3) as u64,
+                target: ([192, 0, 2, 10 + (i % 3) as u8], 3478).into(),
+                mapped: (HERE, 31000 + 11 * i as u16).into(),
+            })
+            .collect();
+        assert!(partial_stride(&samples, 3, 2));
+        assert!(!partial_stride(&samples, 3, 1));
+        assert!(!partial_stride(&samples, 3, 0));
+        assert!(!partial_stride(&samples[..6], 3, 2));
+        samples[5].mapped.set_port(45000);
+        assert!(!partial_stride(&samples, 3, 2));
+    }
 
     fn remote(id: PeerId, kind: NatType) -> UdpPunchCandidate {
         UdpPunchCandidate {

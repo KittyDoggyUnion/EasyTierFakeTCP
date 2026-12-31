@@ -366,6 +366,12 @@ where
                     .attempt(task_info.dst_peer_id, "udp", "initiator");
             let ret = {
                 let _lock = self.sym_punch_lock.lock().await;
+                // The queue can outlive a policy update or a successful dial.
+                if self.should_skip_blacklisted(task_info.dst_peer_id)
+                    || self.runtime.paired_connected(task_info.dst_peer_id)
+                {
+                    return Ok(());
+                }
                 attempt
                     .track(
                         "udp_sym_to_cone",
