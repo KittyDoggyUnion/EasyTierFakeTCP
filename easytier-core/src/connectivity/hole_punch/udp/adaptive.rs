@@ -6,6 +6,10 @@
 mod tests;
 #[path = "adaptive/trajectory.rs"]
 mod trajectory;
+#[path = "adaptive/reserve.rs"]
+pub(crate) mod reserve;
+#[path = "adaptive/campus.rs"]
+pub(crate) mod campus;
 
 use super::prediction::{Observation, PortWindow, predict_windows};
 use std::collections::{BTreeMap, BTreeSet};

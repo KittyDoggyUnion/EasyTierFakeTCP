@@ -619,6 +619,7 @@ where
         dst_peer_id: PeerId,
         remote: SocketAddr,
         servers: &[SocketAddr],
+        pooled: bool,
         admission: PeerAdmission<'_>,
     ) -> anyhow::Result<SymPunchResult> {
         let context = self.runtime.socket_context().with_ip_version(IpVersion::V4);
@@ -704,10 +705,38 @@ where
             array.add_new_socket(socket).await?;
         }
         strategy("udp_predicted_window");
-        self.punch_port_windows(admission, &array, remote, windows, original.len(), probe_at)
-            .await
+        let hint = probe_at.filter(|_| pooled).and_then(|stamp| {
+            if prior.is_empty() {
+                let mut seeds = self.stun.udp_pool_seed(stamp);
+                seeds.retain(|(peer, _)| servers.contains(peer));
+                super::adaptive::campus::cold(&frame, &seeds, &windows)
+                    .or_else(|| super::adaptive::reserve::cold(&frame, &seeds, &windows))
+            } else {
+                super::adaptive::campus::advise(&frame, &prior, &allowed, &windows, true)
+                    .or_else(|| super::adaptive::reserve::select(&frame, &prior, &windows))
+            }
+        });
+        if let Some(h) = hint {
+            tracing::debug!(
+                slot = h.index,
+                drift = h.drift,
+                cold = prior.is_empty(),
+                "UDP pool reserve available"
+            );
+        }
+        self.run_windows(
+            admission,
+            &array,
+            remote,
+            windows,
+            original.len(),
+            probe_at,
+            hint,
+        )
+        .await
     }
 
+    #[cfg(test)]
     async fn punch_port_windows(
         &self,
         admission: PeerAdmission<'_>,
@@ -716,6 +745,21 @@ where
         windows: Vec<PortWindow>,
         original: usize,
         probe_at: Option<i64>,
+    ) -> anyhow::Result<SymPunchResult> {
+        self.run_windows(admission, array, remote, windows, original, probe_at, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_windows(
+        &self,
+        admission: PeerAdmission<'_>,
+        array: &UdpSocketArray<R>,
+        remote: SocketAddr,
+        windows: Vec<PortWindow>,
+        original: usize,
+        probe_at: Option<i64>,
+        hint: Option<super::adaptive::campus::Hint>,
     ) -> anyhow::Result<SymPunchResult> {
         let dst_peer_id = admission.peer;
         if windows.is_empty() {
@@ -739,7 +783,8 @@ where
             let guard = guard.clone();
             let signaling = self.signaling.clone();
             let runtime = self.runtime.clone();
-            async move |windows: &[PortWindow]| {
+            async move |windows: &[PortWindow], repeat: bool| {
+                let mut acknowledged = true;
                 let pass_start = Instant::now();
                 for (
                     index,
@@ -754,7 +799,7 @@ where
                     if !prediction_active(runtime.as_ref(), dst_peer_id)
                         || guard.as_ref().is_some_and(ProbeGuard::stale)
                     {
-                        break;
+                        return false;
                     }
                     // New windows share only the unused part of the previous budget.
                     let window_timeout = if index < original {
@@ -763,11 +808,14 @@ where
                         let remaining =
                             PORT_WINDOW_PRIMING_GRACE.saturating_sub(pass_start.elapsed());
                         if remaining.is_zero() {
-                            break;
+                            return false;
                         }
                         remaining / (windows.len() - index) as u32
                     };
                     let request = SendPunchPacketEasySym {
+                        kdu_pool_start_v1: hint
+                            .filter(|h| repeat && h.index == index)
+                            .map(|h| u32::from(h.lower())),
                         listener_mapped_addr: remote,
                         public_ips: vec![ip],
                         transaction_id: tid,
@@ -777,11 +825,13 @@ where
                     };
                     let rpc = signaling.send_punch_packet_easy_sym(dst_peer_id, request);
                     match timeout(window_timeout, rpc).await {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(())) => continue,
                         Ok(Err(error)) => tracing::debug!(?error, "predicted port window rejected"),
                         Err(_) => tracing::debug!("predicted port window timed out"),
                     }
+                    acknowledged = false;
                 }
+                acknowledged
             }
         };
         let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
@@ -807,12 +857,14 @@ where
             guard,
         };
         let punch_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            send_windows(&windows).await;
+            let complete = send_windows(&windows, false).await;
             if ready.send(WindowPhase::Primed).is_err() {
                 return;
             }
             sleep(Duration::from_millis(200)).await;
-            send_windows(&windows).await;
+            // Prefer the actual reply. The alternate only spends an otherwise
+            // redundant third copy after a completely acknowledged primary pass.
+            send_windows(&windows, complete).await;
             let _ = ready.send(WindowPhase::Finished(Instant::now()));
         }));
         self.check_hole_punch_result(
@@ -853,6 +905,7 @@ where
             return;
         };
         let req = SendPunchPacketEasySym {
+            kdu_pool_start_v1: None,
             listener_mapped_addr: remote_mapped_addr,
             public_ips,
             transaction_id: tid,
@@ -1055,8 +1108,13 @@ where
         if !servers.is_empty() {
             stage("sample_mappings");
             let stamp = probe_stamp(self.stun.as_ref());
-            let attempt =
-                self.punch_predicted_ports(dst_peer_id, remote_mapped_addr, &servers, admission);
+            let attempt = self.punch_predicted_ports(
+                dst_peer_id,
+                remote_mapped_addr,
+                &servers,
+                resp.kdu_pool_v1 == Some(true),
+                admission,
+            );
             match timeout(PORT_PREDICTION_TIMEOUT, attempt).await {
                 Ok(Ok(SymPunchResult::Admitted)) => {
                     tracing::info!(
@@ -2056,6 +2114,7 @@ mod tests {
                 .flatten();
             self.listener_requests.lock().await.push(request);
             Ok(super::super::SelectPunchListenerResponse {
+                kdu_pool_v1: None,
                 listener_mapped_addr: SocketAddr::from(([127, 0, 0, 1], 30000)),
                 transaction_id,
             })
@@ -3367,6 +3426,7 @@ mod tests {
                     2,
                     ([127, 0, 0, 1], 42222).into(),
                     &routes(),
+                    false,
                     PeerAdmission {
                         peer: 2,
                         sink: &sink,
@@ -3699,6 +3759,70 @@ mod tests {
         tokio::select! {
             result=&mut attempt=>panic!("terminated before recording probe: {}",result.is_ok()),
             result=tokio::time::timeout(Duration::from_millis(1700),observe)=>result.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn return_pool_keeps_primary_and_rolls_back_unacknowledged_repeat() {
+        use super::super::adaptive::campus::Hint;
+        for mode in 0..3 {
+            let runtime = Arc::new(MockRuntime::new());
+            let mut signal = RecordingSignaling::new(0);
+            if mode == 1 {
+                signal.rejected_base_port = Some(4100);
+            }
+            if mode == 2 {
+                signal.stalled_ports = vec![4100];
+            }
+            let signal = Arc::new(signal);
+            let stun = Arc::new(MockStunInfoProvider {
+                second: Some(routes()[1]),
+                ..Default::default()
+            });
+            let client = UdpSymToConePunchClient::new(runtime.clone(), signal.clone(), stun);
+            let array =
+                UdpSocketArray::new_with_context(1, runtime.clone(), runtime.socket_context());
+            array.start().await.unwrap();
+            let window = PortWindow {
+                ip: Ipv4Addr::LOCALHOST,
+                base: 4100,
+                count: 16,
+                incremental: true,
+            };
+            let hint = Hint {
+                index: 0,
+                replacement: PortWindow {
+                    base: 6500,
+                    ..window
+                },
+                drift: 0,
+            };
+            let sink = Admission::default();
+            let _ = client
+                .run_windows(
+                    PeerAdmission {
+                        peer: 2,
+                        sink: &sink,
+                    },
+                    &array,
+                    ([127, 0, 0, 1], 41323).into(),
+                    vec![window],
+                    1,
+                    Some(42),
+                    Some(hint),
+                )
+                .await
+                .unwrap();
+            let requests = signal.easy_requests.lock().await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].base_port_num, 4100);
+            assert_eq!(requests[1].base_port_num, 4100);
+            assert_eq!(requests[0].kdu_pool_start_v1, None);
+            assert_eq!(requests[1].kdu_pool_start_v1, (mode == 0).then_some(6501));
+            assert_eq!(requests[0].transaction_id, requests[1].transaction_id);
+            assert_eq!(requests[0].max_port_num, requests[1].max_port_num);
+            drop(array);
+            assert_candidates_released(&runtime).await;
         }
     }
 

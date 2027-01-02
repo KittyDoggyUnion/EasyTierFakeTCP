@@ -72,6 +72,7 @@ fn select_listener_response_from_rpc(
     response: SelectPunchListenerResponse,
 ) -> Result<CoreSelectPunchListenerResponse, UdpHolePunchSignalError> {
     Ok(CoreSelectPunchListenerResponse {
+        kdu_pool_v1: response.kdu_pool_v1,
         transaction_id: response.transaction_id,
         listener_mapped_addr: SocketAddr::from(
             response
@@ -85,6 +86,7 @@ fn select_listener_response_to_rpc(
     response: CoreSelectPunchListenerResponse,
 ) -> SelectPunchListenerResponse {
     SelectPunchListenerResponse {
+        kdu_pool_v1: response.kdu_pool_v1,
         listener_mapped_addr: Some(response.listener_mapped_addr.into()),
         transaction_id: response.transaction_id,
     }
@@ -113,6 +115,7 @@ fn hard_symmetric_request_to_rpc(request: SendPunchPacketHardSym) -> SendPunchPa
 
 fn easy_symmetric_request_to_rpc(request: SendPunchPacketEasySym) -> SendPunchPacketEasySymRequest {
     SendPunchPacketEasySymRequest {
+        kdu_pool_start_v1: request.kdu_pool_start_v1,
         listener_mapped_addr: Some(request.listener_mapped_addr.into()),
         public_ips: request.public_ips.into_iter().map(Into::into).collect(),
         transaction_id: request.transaction_id,
@@ -438,6 +441,7 @@ fn easy_symmetric_request_from_rpc(
         "send_punch_packet_easy_sym request missing listener_addr"
     ))?;
     Ok(SendPunchPacketEasySym {
+        kdu_pool_start_v1: input.kdu_pool_start_v1,
         listener_mapped_addr: listener_addr.into(),
         public_ips: input.public_ips.into_iter().map(Into::into).collect(),
         transaction_id: input.transaction_id,
@@ -538,7 +542,11 @@ where
         .await
         .map_err(signal_error_to_rpc_error)?;
 
-        Ok(select_listener_response_to_rpc(response))
+        let mut reply = select_listener_response_to_rpc(response);
+        if self.inner.pool_allowed(controller.source_peer_id()) {
+            reply.kdu_pool_v1 = Some(true);
+        }
+        Ok(reply)
     }
 
     async fn send_punch_packet_cone(
@@ -645,6 +653,60 @@ mod tests {
         listener_mapped_addr: Option<crate::proto::common::SocketAddr>,
     }
 
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyWindow {
+        #[prost(message, optional, tag = "1")]
+        listener_mapped_addr: Option<crate::proto::common::SocketAddr>,
+        #[prost(message, repeated, tag = "2")]
+        public_ips: Vec<crate::proto::common::Ipv4Addr>,
+        #[prost(uint32, tag = "3")]
+        transaction_id: u32,
+        #[prost(uint32, tag = "4")]
+        base_port_num: u32,
+        #[prost(uint32, tag = "5")]
+        max_port_num: u32,
+        #[prost(bool, tag = "6")]
+        is_incremental: bool,
+    }
+
+    #[test]
+    fn reserve_fields_are_optional_and_legacy_responses_omit_capability() {
+        let msg = CoreSelectPunchListenerResponse {
+            listener_mapped_addr: "198.51.100.8:41233".parse().unwrap(),
+            transaction_id: None,
+            kdu_pool_v1: Some(true),
+        };
+        let offer = select_listener_response_to_rpc(msg.clone());
+        let old =
+            LegacySelectPunchListenerResponse::decode(offer.encode_to_vec().as_slice()).unwrap();
+        let absent = SelectPunchListenerResponse::decode(old.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(absent.kdu_pool_v1, None);
+        assert_eq!(offer.encoded_len(), absent.encoded_len() + 2);
+        assert_eq!(select_listener_response_from_rpc(offer).unwrap(), msg);
+        let cmd = SendPunchPacketEasySym {
+            listener_mapped_addr: msg.listener_mapped_addr,
+            public_ips: vec![Ipv4Addr::LOCALHOST],
+            transaction_id: 77,
+            base_port_num: 14000,
+            max_port_num: 16,
+            is_incremental: false,
+            kdu_pool_start_v1: Some(65520),
+        };
+        let extended = easy_symmetric_request_to_rpc(cmd.clone());
+        let mut original = extended.clone();
+        original.kdu_pool_start_v1 = None;
+        assert_eq!(extended.encoded_len(), original.encoded_len() + 4);
+        let old = LegacyWindow::decode(extended.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(old.encode_to_vec(), original.encode_to_vec());
+        assert_eq!(easy_symmetric_request_from_rpc(extended).unwrap(), cmd);
+        assert_eq!(
+            easy_symmetric_request_from_rpc(original)
+                .unwrap()
+                .kdu_pool_start_v1,
+            None
+        );
+    }
+
     #[test]
     fn listener_registration_fields_are_compatible_with_legacy_wire_messages() {
         let request = select_listener_request_to_rpc(SelectPunchListener {
@@ -670,6 +732,7 @@ mod tests {
 
         let mapped_addr = "198.51.100.1:31001".parse().unwrap();
         let response = select_listener_response_to_rpc(CoreSelectPunchListenerResponse {
+            kdu_pool_v1: None,
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
         });
@@ -713,6 +776,7 @@ mod tests {
 
         let mapped_addr: SocketAddr = "198.51.100.1:31001".parse().unwrap();
         let core_response = CoreSelectPunchListenerResponse {
+            kdu_pool_v1: None,
             listener_mapped_addr: mapped_addr,
             transaction_id: Some(0),
         };
@@ -790,6 +854,7 @@ mod tests {
     #[test]
     fn easy_symmetric_dto_round_trip_preserves_all_fields() {
         let request = SendPunchPacketEasySym {
+            kdu_pool_start_v1: None,
             listener_mapped_addr: "198.51.100.5:31005".parse().unwrap(),
             public_ips: vec![Ipv4Addr::new(203, 0, 113, 5)],
             transaction_id: 15,

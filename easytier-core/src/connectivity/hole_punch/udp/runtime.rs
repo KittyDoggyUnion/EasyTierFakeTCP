@@ -97,6 +97,7 @@ pub struct SelectPunchListener {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectPunchListenerResponse {
+    pub kdu_pool_v1: Option<bool>,
     pub listener_mapped_addr: SocketAddr,
     pub transaction_id: Option<u32>,
 }
@@ -127,6 +128,7 @@ pub struct SendPunchPacketHardSymResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendPunchPacketEasySym {
+    pub kdu_pool_start_v1: Option<u32>,
     pub listener_mapped_addr: SocketAddr,
     pub public_ips: Vec<Ipv4Addr>,
     pub transaction_id: u32,

@@ -44,6 +44,8 @@ struct SymmetricSource {
     tid: u32,
     updated: Instant,
     used: u8,
+    // Scoped to the same owner, listener and transaction, with existing expiry.
+    receipts: Vec<(Ipv4Addr, u16)>,
     observer: crate::socket::udp::UdpHolePunchObserver,
 }
 
@@ -198,6 +200,10 @@ where
 
     // No extra listener or background receiver. The untrusted observed source
     // can replace a redundant datagram per observation; it cannot establish a session.
+    pub(super) fn pool_allowed(&self, peer: Option<crate::config::PeerId>) -> bool {
+        self.reply_allowed(peer) && peer.is_some_and(|p| self.common.runtime.enhanced_punch(p))
+    }
+
     fn reply_allowed(&self, peer: Option<crate::config::PeerId>) -> bool {
         peer.is_some_and(|id| {
             !self.stopping.load(Ordering::Acquire)
@@ -241,6 +247,7 @@ where
                         owner,
                         tid,
                         used: 0,
+                        receipts: Vec::new(),
                         updated: Instant::now(),
                         observer,
                     })
@@ -305,6 +312,16 @@ where
             anyhow::bail!("send_punch_packet_easy_sym invalid port range");
         }
 
+        let eligible = request.public_ips.len() == 1
+            && request.max_port_num == 16
+            && port_start >= 1024
+            && port_end - port_start == 15
+            && self.pool_allowed(peer);
+        let key = (request.public_ips[0], port_start as u16);
+        let repeated = eligible && reply.as_ref().is_some_and(|r| r.receipts.contains(&key));
+        let pool = request
+            .kdu_pool_start_v1
+            .filter(|start| repeated && (1024..=65520).contains(start) && *start != port_start);
         let ports = (port_start..=port_end)
             .map(|port| port as u16)
             .collect::<Vec<_>>();
@@ -323,7 +340,17 @@ where
                 SymmetricPass::Window {
                     enhanced: self.reply_allowed(peer),
                 },
-                &mut || self.next_reply(&mut reply),
+                &mut |index| {
+                    self.next_reply(&mut reply).or_else(|| {
+                        let start = pool?;
+                        self.pool_allowed(peer).then(|| {
+                            SocketAddr::V4(SocketAddrV4::new(
+                                request.public_ips[0],
+                                (start + index as u32) as u16,
+                            ))
+                        })
+                    })
+                },
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet")?;
@@ -335,6 +362,11 @@ where
             && self.reply_allowed(peer)
             && listener.running.load()
         {
+            if repeated {
+                entry.receipts.retain(|v| *v != key);
+            } else if eligible && entry.receipts.len() < 7 && request.kdu_pool_start_v1.is_none() {
+                entry.receipts.push(key);
+            }
             entry.updated = Instant::now();
             *listener.next_window.lock().unwrap() = Some(entry);
         }
@@ -376,7 +408,7 @@ where
                     offset: last_port_index,
                     count: max_k2 as usize,
                 },
-                &mut || self.next_reply(&mut reply),
+                &mut |_| self.next_reply(&mut reply),
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet randomly")?;
@@ -415,6 +447,7 @@ where
         }
 
         Ok(SelectPunchListenerResponse {
+            kdu_pool_v1: None,
             listener_mapped_addr: selected.mapped_addr,
             transaction_id: request.transaction_id,
         })
@@ -987,7 +1020,7 @@ async fn send_symmetric_hole_punch_packet<S>(
     transaction_id: u32,
     public_ips: &[Ipv4Addr],
     pass: SymmetricPass,
-    reply: &mut (impl FnMut() -> Option<SocketAddr> + Send),
+    reply: &mut (impl FnMut(usize) -> Option<SocketAddr> + Send),
 ) -> anyhow::Result<usize>
 where
     S: VirtualUdpSocket + 'static,
@@ -1011,12 +1044,12 @@ where
                 let packet =
                     new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
                 if copy == 2
-                    && let Some(source) = reply().filter(|s| *s != addr)
+                    && let Some(source) = reply(cur_port_idx).filter(|s| *s != addr)
                 {
                     // The credit is consumed even on error. A failed refinement
                     // must not reject the original request or add another retry.
                     let sent = udp.send_to(&packet, source).await.is_ok();
-                    tracing::debug!(sent, "UDP symmetric observed-source reply");
+                    tracing::debug!(sent, "UDP symmetric directed reply");
                 } else {
                     udp.send_to(&packet, addr).await?;
                 }
@@ -1968,6 +2001,7 @@ mod tests {
                 .send_punch_packet_easy_sym_inner(
                     None,
                     SendPunchPacketEasySym {
+                        kdu_pool_start_v1: None,
                         listener_mapped_addr,
                         public_ips: public_ips.clone(),
                         transaction_id: 9,
@@ -2013,6 +2047,7 @@ mod tests {
             .send_punch_packet_easy_sym_inner(
                 None,
                 SendPunchPacketEasySym {
+                    kdu_pool_start_v1: None,
                     listener_mapped_addr,
                     public_ips: public_ips.clone(),
                     transaction_id: 9,
@@ -2049,7 +2084,7 @@ mod tests {
                 offset: 1,
                 count: 2,
             },
-            &mut || None,
+            &mut |_| None,
         )
         .await
         .unwrap();
@@ -2080,7 +2115,7 @@ mod tests {
                 offset: 0,
                 count: 1,
             },
-            &mut || None,
+            &mut |_| None,
         )
         .await
         .unwrap_err();
@@ -2173,6 +2208,7 @@ mod tests {
             server.start().await;
             server.common.select_listener(false, false).await.unwrap();
             let req = SendPunchPacketEasySym {
+                kdu_pool_start_v1: None,
                 listener_mapped_addr: mapped,
                 public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
                 transaction_id: 1234,
@@ -2317,6 +2353,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reserve_reuses_a_single_copy_per_port_and_rechecks_permission() {
+        for (peer, base, armed) in [
+            (Some(42), Some(44000), true),
+            (Some(44), Some(44000), false),
+            (None, Some(44000), false),
+            (Some(42), Some(65521), false),
+            (Some(42), Some(0), false),
+            (Some(42), None, false),
+        ] {
+            let l = listener(10201, Vec::new());
+            let socket = l.socket.clone();
+            let mapped = l.mapped_addr;
+            let srv = UdpHolePunchServer::new(
+                Arc::new(MockRuntime::new(vec![l])),
+                mock_stun(),
+                Arc::new(MockSink::default()),
+                UdpSymPunchLock::default(),
+            );
+            srv.start().await;
+            srv.common.select_listener(false, false).await.unwrap();
+            let ip = Ipv4Addr::new(198, 51, 100, 1);
+            let request = SendPunchPacketEasySym {
+                listener_mapped_addr: mapped,
+                public_ips: vec![ip],
+                transaction_id: 45,
+                base_port_num: 17400,
+                max_port_num: 16,
+                is_incremental: true,
+                kdu_pool_start_v1: base,
+            };
+            // An unsolicited extension on a first pass cannot use a third copy.
+            srv.send_easy_for(peer, request.clone()).await.unwrap();
+            {
+                let mut packets = socket.sent.lock().await;
+                assert_eq!(packets.len(), 96);
+                assert!(
+                    packets
+                        .iter()
+                        .all(|(_, a)| (17401..=17416).contains(&a.port()))
+                );
+                packets.clear();
+            }
+            let mut first = request.clone();
+            first.kdu_pool_start_v1 = None;
+            srv.send_easy_for(peer, first).await.unwrap();
+            socket.sent.lock().await.clear();
+            srv.send_easy_for(peer, request).await.unwrap();
+            {
+                let packets = socket.sent.lock().await;
+                assert_eq!(packets.len(), 96);
+                assert!(packets.iter().all(|(_, a)| a.ip() == ip));
+                for offset in 0..16 {
+                    let count = |port| packets.iter().filter(|(_, a)| a.port() == port).count();
+                    assert_eq!(count(17401 + offset), if armed { 4 } else { 6 });
+                    assert_eq!(count(44000 + offset), if armed { 2 } else { 0 });
+                }
+            }
+            srv.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_needs_a_fresh_receipt_for_the_exact_window_and_member() {
+        for mode in 0..9 {
+            let l = listener(10805, Vec::new());
+            let socket = l.socket.clone();
+            let mapped = l.mapped_addr;
+            let srv = UdpHolePunchServer::new(
+                Arc::new(MockRuntime::new(vec![l])),
+                mock_stun(),
+                Arc::new(MockSink::default()),
+                UdpSymPunchLock::default(),
+            );
+            srv.start().await;
+            srv.common.select_listener(false, false).await.unwrap();
+            let mut r = SendPunchPacketEasySym {
+                listener_mapped_addr: mapped,
+                public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
+                transaction_id: 43,
+                base_port_num: 20000,
+                max_port_num: 16,
+                is_incremental: false,
+                kdu_pool_start_v1: None,
+            };
+            srv.send_easy_for(Some(42), r.clone()).await.unwrap();
+            socket.sent.lock().await.clear();
+            let mut owner = Some(42);
+            match mode {
+                0 => r.transaction_id += 1,
+                1 => r.public_ips[0] = Ipv4Addr::new(198, 51, 100, 2),
+                2 => r.base_port_num += 1,
+                3 => owner = Some(45),
+                4 => {
+                    let l = srv.common.listeners.lock().await[0].clone();
+                    l.next_window.lock().unwrap().as_mut().unwrap().updated =
+                        Instant::now() - Duration::from_secs(2);
+                }
+                5 => r.max_port_num = 15,
+                6 => r.is_incremental = true,
+                7 => r.public_ips.push(Ipv4Addr::new(198, 51, 100, 3)),
+                _ => {}
+            }
+            r.kdu_pool_start_v1 = Some(65520);
+            srv.send_easy_for(owner, r.clone()).await.unwrap();
+            {
+                let mut packets = socket.sent.lock().await;
+                let changed = packets.iter().filter(|(_, a)| a.port() >= 65520).count();
+                assert_eq!(changed, if mode == 8 { 32 } else { 0 });
+                assert!(
+                    packets
+                        .iter()
+                        .all(|(_, a)| r.public_ips.contains(&match a.ip() {
+                            std::net::IpAddr::V4(ip) => ip,
+                            _ => panic!("unexpected address family"),
+                        }))
+                );
+                packets.clear();
+            }
+            if mode == 8 {
+                srv.send_easy_for(owner, r).await.unwrap();
+                let spent = socket.sent.lock().await;
+                assert_eq!(spent.len(), 96);
+                assert!(spent.iter().all(|(_, dest)| dest.port() < 65520));
+            }
+            srv.stop().await;
+        }
+    }
+
+    #[tokio::test]
     async fn next_window_matches_the_same_peer_listener_and_tid_only() {
         let l = listener(10104, Vec::new());
         let mapped = l.mapped_addr;
@@ -2331,6 +2496,7 @@ mod tests {
         srv.start().await;
         srv.common.select_listener(false, false).await.unwrap();
         let request = SendPunchPacketEasySym {
+            kdu_pool_start_v1: None,
             listener_mapped_addr: mapped,
             public_ips: vec![Ipv4Addr::new(198, 51, 100, 1)],
             transaction_id: 50,

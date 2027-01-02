@@ -74,6 +74,11 @@ pub trait StunInfoProvider: Send + Sync {
         None
     }
 
+    /// Verified, local-only observations. Older providers have no seed.
+    fn udp_pool_seed(&self, _at: i64) -> Vec<(SocketAddr, SocketAddr)> {
+        Vec::new()
+    }
+
     /// Responding UDP STUN destinations, with priority for distinct IPv4 egresses.
     fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
         Vec::new()
@@ -618,6 +623,39 @@ where
         only
     }
 
+    fn udp_pool_seed(&self, at: i64) -> Vec<(SocketAddr, SocketAddr)> {
+        let allowed = self.udp_prediction_egresses(at);
+        let now = unix_timestamp();
+        if allowed.is_empty() || now < at || now.saturating_sub(at) > 20 {
+            return Vec::new();
+        }
+        let guard = self.udp_nat_test_result.read().unwrap();
+        if guard.status.observed_at != at
+            || guard.status.last_success_at != at
+            || guard.status.state() != crate::proto::common::nat_probe::State::Success
+        {
+            return Vec::new();
+        }
+        let Some(result) = guard.result.as_ref() else {
+            return Vec::new();
+        };
+        result
+            .stun_resps
+            .iter()
+            .filter_map(|r| {
+                let SocketAddr::V4(mapped) = r.mapped_socket_addr? else {
+                    return None;
+                };
+                (r.recv_from_addr == r.stun_server_addr
+                    && allowed.contains(mapped.ip())
+                    && mapped.port() >= 1024
+                    && mapped.port() != r.local_addr.port())
+                .then_some((r.stun_server_addr, SocketAddr::V4(mapped)))
+            })
+            .take(16)
+            .collect()
+    }
+
     fn udp_prediction_egresses(&self, observed_at: i64) -> Vec<Ipv4Addr> {
         use crate::proto::common::nat_probe::State;
         let guard = self.udp_nat_test_result.read().unwrap();
@@ -1087,6 +1125,7 @@ mod tests {
         assert_eq!(collector.tcp_socket_context, tcp_context);
     }
 
+    // G4 fixture. Exercise the real UDP/TCP collector, not a constructed union.
     #[tokio::test]
     async fn gl_protocol_split_g4() {
         use crate::connectivity::hole_punch::udp::mapped_ipv4;
@@ -1226,6 +1265,8 @@ mod tests {
             collector.udp_prediction_egresses(at),
             vec![Ipv4Addr::new(198, 51, 100, 10)]
         );
+        assert!(collector.udp_pool_seed(at + 1).is_empty());
+        assert!(collector.udp_pool_seed(0).is_empty());
         assert!(collector.udp_prediction_egresses(at + 1).is_empty());
         assert!(collector.udp_prediction_egresses(0).is_empty());
         {

@@ -213,6 +213,8 @@ message SelectPunchListenerRequest {
 }
 
 message SelectPunchListenerResponse {
+  // A legacy responder omits this optional one-attempt capability.
+  optional bool kdu_pool_v1 = 3;
   common.SocketAddr listener_mapped_addr = 1;
   // Echoed only after source observation is registered; absent on older peers.
   optional uint32 transaction_id = 2;
@@ -242,6 +244,8 @@ message SendPunchPacketHardSymRequest {
 message SendPunchPacketHardSymResponse { uint32 next_port_index = 1; }
 
 message SendPunchPacketEasySymRequest {
+  // Inclusive lower bound. Only for the same IPv4 and exactly 16 ports.
+  optional uint32 kdu_pool_start_v1 = 7;
   common.SocketAddr listener_mapped_addr = 1;
   repeated common.Ipv4Addr public_ips = 2;
   uint32 transaction_id = 3;
