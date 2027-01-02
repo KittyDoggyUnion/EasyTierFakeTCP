@@ -284,6 +284,8 @@ where
             .symmetric_listener(peer, request.listener_mapped_addr, request.transaction_id)
             .await?;
 
+        let epoch = listener.retry_epoch.load();
+        listener.retry_band.lock().unwrap().take();
         if request.public_ips.is_empty() {
             tracing::warn!("send_punch_packet_easy_sym got zero len public ip");
             anyhow::bail!("send_punch_packet_easy_sym got zero len public ip");
@@ -334,13 +336,13 @@ where
         for _ in 0..2 {
             send_symmetric_hole_punch_packet(
                 &ports,
-                listener.get_socket(),
+                listener.punch_socket(),
                 request.transaction_id,
                 &request.public_ips,
                 SymmetricPass::Window {
                     enhanced: self.reply_allowed(peer),
                 },
-                &mut |index| {
+                &mut |index, _| {
                     self.next_reply(&mut reply).or_else(|| {
                         let start = pool?;
                         self.pool_allowed(peer).then(|| {
@@ -367,6 +369,16 @@ where
             } else if eligible && entry.receipts.len() < 7 && request.kdu_pool_start_v1.is_none() {
                 entry.receipts.push(key);
             }
+            if let Some(start) = pool.and_then(|s| u16::try_from(s).ok())
+                && request.is_incremental
+                && entry.receipts.is_empty()
+                && self.pool_allowed(peer)
+            {
+                let mut pending = listener.retry_band.lock().unwrap();
+                if epoch == listener.retry_epoch.load() {
+                    *pending = RetryBand::new(entry.owner, entry.tid, key.0, start, key.1);
+                }
+            }
             entry.updated = Instant::now();
             *listener.next_window.lock().unwrap() = Some(entry);
         }
@@ -385,6 +397,11 @@ where
             .symmetric_listener(peer, request.listener_mapped_addr, request.transaction_id)
             .await?;
 
+        // One-shot: a mismatched or cancelled fallback also consumes it.
+        let epoch = listener.retry_epoch.load();
+        let band = listener.retry_band.lock().unwrap().take();
+        let band = band
+            .filter(|b| b.eligible(peer, &request) && reply.is_some() && self.pool_allowed(peer));
         if request.public_ips.is_empty() {
             tracing::warn!("try_punch_symmetric got zero len public ip");
             anyhow::bail!("try_punch_symmetric got zero len public ip");
@@ -398,17 +415,33 @@ where
         }
 
         let mut next_port_index = 0;
-        for _ in 0..2 {
+        for pass in 0..2 {
             next_port_index = send_symmetric_hole_punch_packet(
                 &self.shuffled_port_vec,
-                listener.get_socket(),
+                listener.punch_socket(),
                 request.transaction_id,
                 &request.public_ips,
                 SymmetricPass::Random {
                     offset: last_port_index,
                     count: max_k2 as usize,
                 },
-                &mut |_| self.next_reply(&mut reply),
+                &mut |index, ip| {
+                    // Preserve pass one, every random destination and cursor,
+                    // and all observed replies. Only the third duplicate in
+                    // pass two may be reassigned, for at most 16 positions.
+                    self.next_reply(&mut reply).or_else(|| {
+                        let b = band.as_ref()?;
+                        if pass != 1
+                            || reply.is_none()
+                            || !listener.running.load()
+                            || listener.retry_epoch.load() != epoch
+                        {
+                            return None;
+                        }
+                        let addr = b.slot(ip, index.checked_sub(last_port_index)?)?;
+                        self.pool_allowed(peer).then_some(addr)
+                    })
+                },
             )
             .await
             .with_context(|| "failed to send symmetric hole punch packet randomly")?;
@@ -551,6 +584,7 @@ where
                         let listener = &listeners[index];
                         listener.hole_punch_observers.expire_prepared();
                         SymmetricSource::expire(&mut listener.next_window.lock().unwrap());
+                        listener.retry_band.lock().unwrap().take_if(|b| !b.fresh());
                         let active = listener.last_active_time.load().elapsed().as_secs() < 40
                             || listener.last_select_time.load().elapsed().as_secs() < 30;
                         if active {
@@ -766,7 +800,66 @@ where
     }
 }
 
+// A successfully negotiated lower pool may have advanced again by the
+// time the peer binds its larger fallback array. No observer, socket,
+// identity proof or received packet is transferred across transactions.
+#[derive(Clone, Copy)]
+struct RetryBand {
+    owner: crate::config::PeerId,
+    tid: u32,
+    ip: Ipv4Addr,
+    low: u16,
+    at: Instant,
+}
+
+impl RetryBand {
+    fn new(
+        owner: crate::config::PeerId,
+        tid: u32,
+        ip: Ipv4Addr,
+        low: u16,
+        high: u16,
+    ) -> Option<Self> {
+        // Restrict the sparse samples to the gap between the two windows.
+        (low >= 1024 && high.saturating_sub(low) >= 144).then(|| Self {
+            owner,
+            tid,
+            ip,
+            low,
+            at: Instant::now(),
+        })
+    }
+
+    fn eligible(&self, peer: Option<crate::config::PeerId>, req: &SendPunchPacketHardSym) -> bool {
+        Some(self.owner) == peer
+            && req.transaction_id != self.tid
+            && req.public_ips.len() == 2
+            && req.public_ips[0] != req.public_ips[1]
+            && req.public_ips.contains(&self.ip)
+            && self.fresh()
+    }
+
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < Duration::from_secs(3)
+    }
+
+    fn slot(&self, ip: Ipv4Addr, offset: usize) -> Option<SocketAddr> {
+        if ip != self.ip || offset >= 16 || !self.fresh() {
+            return None;
+        }
+        // One point per eight positions, with a stagger so both parities
+        // and all residues modulo 4, 8 and 16 get equal representation.
+        let i = offset as u16;
+        let port = self.low.checked_add(16 + 8 * i + i / 2)?;
+        Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+    }
+}
+
 struct UdpPunchListenerRecord<S> {
+    // A new listener selection invalidates both an armed band and work
+    // suspended in an earlier RPC. No socket lock is held across an await.
+    retry_epoch: AtomicCell<u64>,
+    retry_band: std::sync::Mutex<Option<RetryBand>>,
     socket: Arc<S>,
     hole_punch_observers: crate::socket::udp::UdpHolePunchObserverRegistry,
     next_window: std::sync::Mutex<Option<SymmetricSource>>,
@@ -846,6 +939,8 @@ where
         Self {
             socket,
             hole_punch_observers,
+            retry_epoch: Default::default(),
+            retry_band: Default::default(),
             next_window: Default::default(),
             tasks: Mutex::new(tasks),
             connection_tasks,
@@ -862,6 +957,17 @@ where
     }
 
     fn get_socket(&self) -> Arc<S> {
+        self.invalidate_retry_band();
+        self.punch_socket()
+    }
+
+    fn invalidate_retry_band(&self) {
+        let mut pending = self.retry_band.lock().unwrap();
+        self.retry_epoch.fetch_add(1);
+        *pending = None;
+    }
+
+    fn punch_socket(&self) -> Arc<S> {
         self.last_select_time.store(Instant::now());
         self.socket.clone()
     }
@@ -880,6 +986,7 @@ where
     }
 
     async fn stop(&self) {
+        self.invalidate_retry_band();
         self.next_window.lock().unwrap().take();
         let mut tasks = self.tasks.lock().await;
         tasks.abort_all();
@@ -1020,7 +1127,7 @@ async fn send_symmetric_hole_punch_packet<S>(
     transaction_id: u32,
     public_ips: &[Ipv4Addr],
     pass: SymmetricPass,
-    reply: &mut (impl FnMut(usize) -> Option<SocketAddr> + Send),
+    reply: &mut (impl FnMut(usize, Ipv4Addr) -> Option<SocketAddr> + Send),
 ) -> anyhow::Result<usize>
 where
     S: VirtualUdpSocket + 'static,
@@ -1044,7 +1151,7 @@ where
                 let packet =
                     new_hole_punch_packet(transaction_id, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
                 if copy == 2
-                    && let Some(source) = reply(cur_port_idx).filter(|s| *s != addr)
+                    && let Some(source) = reply(cur_port_idx, *pub_ip).filter(|s| *s != addr)
                 {
                     // The credit is consumed even on error. A failed refinement
                     // must not reject the original request or add another retry.
@@ -2084,7 +2191,7 @@ mod tests {
                 offset: 1,
                 count: 2,
             },
-            &mut |_| None,
+            &mut |_, _| None,
         )
         .await
         .unwrap();
@@ -2115,7 +2222,7 @@ mod tests {
                 offset: 0,
                 count: 1,
             },
-            &mut |_| None,
+            &mut |_, _| None,
         )
         .await
         .unwrap_err();
@@ -2350,6 +2457,142 @@ mod tests {
         assert!(registry.observe_fresh(22).is_ok());
         assert!(server.sym_punch_lock.try_lock().is_ok());
         server.stop().await;
+    }
+
+    #[test]
+    fn retry_band_bounds_and_expiry() {
+        let ip = Ipv4Addr::new(198, 51, 100, 1);
+        let other = Ipv4Addr::new(198, 51, 100, 2);
+        assert!(RetryBand::new(42, 7, ip, 1023, 9000).is_none());
+        assert!(RetryBand::new(42, 7, ip, 5000, 5143).is_none());
+        assert!(RetryBand::new(42, 7, ip, 65535, 5111).is_none());
+        let mut b = RetryBand::new(42, 7, ip, 65391, 65535).unwrap();
+        assert_eq!(b.slot(ip, 0).unwrap().port(), 65407);
+        assert_eq!(b.slot(ip, 15).unwrap().port(), 65534);
+        for stride in [2u16, 4, 8, 16] {
+            for residue in 0..stride {
+                assert_eq!(
+                    (0..16)
+                        .filter(|&i| b.slot(ip, i).unwrap().port() % stride == residue)
+                        .count(),
+                    usize::from(16 / stride)
+                );
+            }
+        }
+        assert!(b.slot(ip, 16).is_none());
+        assert!(b.slot(other, 0).is_none());
+        let mut r = SendPunchPacketHardSym {
+            listener_mapped_addr: SocketAddr::from((other, 10305)),
+            public_ips: vec![other, ip],
+            transaction_id: 8,
+            round: 0,
+            port_index: 0,
+        };
+        assert!(b.eligible(Some(42), &r));
+        assert!(!b.eligible(None, &r));
+        assert!(!b.eligible(Some(45), &r));
+        r.transaction_id = 7;
+        assert!(!b.eligible(Some(42), &r));
+        r.transaction_id = 8;
+        for ips in [vec![ip], vec![ip, ip], vec![other, Ipv4Addr::LOCALHOST]] {
+            r.public_ips = ips;
+            assert!(!b.eligible(Some(42), &r));
+        }
+        r.public_ips = vec![ip, other];
+        b.at = Instant::now() - Duration::from_secs(4);
+        assert!(!b.eligible(Some(42), &r));
+        assert!(b.slot(ip, 0).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_band_preserves_random_targets_and_consumes_once() {
+        for mode in 0..7 {
+            let l = listener(10305, Vec::new());
+            let socket = l.socket.clone();
+            let mapped = l.mapped_addr;
+            let mut srv = UdpHolePunchServer::new(
+                Arc::new(MockRuntime::new(vec![l])),
+                mock_stun(),
+                Arc::new(MockSink::default()),
+                UdpSymPunchLock::default(),
+            );
+            srv.shuffled_port_vec = Arc::new((1..=65535).collect());
+            srv.start().await;
+            srv.common.select_listener(false, false).await.unwrap();
+            let ip = Ipv4Addr::new(198, 51, 100, 1);
+            let other = Ipv4Addr::new(198, 51, 100, 2);
+            let mut request = SendPunchPacketEasySym {
+                listener_mapped_addr: mapped,
+                public_ips: vec![ip],
+                transaction_id: 45,
+                base_port_num: 30000,
+                max_port_num: 16,
+                is_incremental: true,
+                kdu_pool_start_v1: None,
+            };
+            if mode != 3 {
+                srv.send_easy_for(Some(42), request.clone()).await.unwrap();
+            }
+            if mode != 2 {
+                request.kdu_pool_start_v1 = Some(20000);
+            }
+            srv.send_easy_for(Some(42), request).await.unwrap();
+            let record = srv.common.listeners.lock().await[0].clone();
+            if mode == 4 {
+                let _ = record.get_socket();
+            }
+            socket.sent.lock().await.clear();
+            let hard = SendPunchPacketHardSym {
+                listener_mapped_addr: mapped,
+                public_ips: vec![other, ip],
+                transaction_id: if mode == 5 { 45 } else { 46 },
+                round: 1,
+                port_index: 65532,
+            };
+            let send = srv.send_hard_for(Some(if mode == 1 { 45 } else { 42 }), hard);
+            tokio::pin!(send);
+            if mode == 6 {
+                // Re-select the listener after one substitution, during pass two.
+                tokio::select! {
+                    biased;
+                    _ = &mut send => panic!("expected to interrupt an active retry"),
+                    _ = async {
+                        loop {
+                            if socket.sent.lock().await.iter().any(|(_, a)| a.port() == 20016) {
+                                let _ = record.get_socket();
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_micros(100)).await;
+                        }
+                    } => {}
+                }
+            }
+            let next = send.await.unwrap();
+            assert!(record.retry_band.lock().unwrap().take().is_none());
+            let packets = socket.sent.lock().await;
+            let n = (next.next_port_index as usize + 3) * 2;
+            assert!((600..=800).contains(&n));
+            assert_eq!(packets.len(), n * 6);
+            for (i, (_, addr)) in packets.iter().enumerate() {
+                let j = (i / 3) % n;
+                let special = (mode == 0 || (mode == 6 && j == 1))
+                    && i >= n * 3
+                    && i % 3 == 2
+                    && j < 32
+                    && j % 2 == 1;
+                let port = if special {
+                    20016 + 8 * (j / 2) + j / 4
+                } else {
+                    1 + (65532 + j / 2) % 65535
+                };
+                assert_eq!(
+                    *addr,
+                    SocketAddr::from((if j % 2 == 0 { other } else { ip }, port as u16))
+                );
+            }
+            drop(packets);
+            srv.stop().await;
+        }
     }
 
     #[tokio::test]
