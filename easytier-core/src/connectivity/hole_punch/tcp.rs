@@ -904,6 +904,7 @@ where
             tcp_revalidated_v1: offer.held,
             connector_mapped_addr: Some(local_mapped_addr.into()),
         };
+        let sent_at = Instant::now();
         let response = match self.transport {
             TcpPunchTransport::Tcp => {
                 self.peer_source
@@ -943,6 +944,7 @@ where
             .ok_or_else(|| anyhow::anyhow!("listener_mapped_addr is required"))?;
         let remote_mapped_addr = remote_mapped_addr.into();
         if let Some(mut r)=round.take(){
+            r.coordination = sent_at.elapsed();
             r.exchange(
                 local_port,
                 local_mapped_addr,

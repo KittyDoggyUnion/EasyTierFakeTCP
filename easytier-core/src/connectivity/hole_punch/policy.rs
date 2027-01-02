@@ -42,7 +42,7 @@ impl BackOff {
         let initial = self.current_idx == 0;
         self.sleep_for_next_backoff().await;
         if source.policies().mode(peer).target().is_none() {
-            return true;
+            return source.launch_allowed(peer, protocol);
         }
         if initial && (other_first || source.defer_fallback(peer, protocol)) {
             // Do not consume the normal retry schedule or create a second
@@ -52,11 +52,7 @@ impl BackOff {
             ))
             .await;
         }
-        let Some(target) = source.policies().mode(peer).target() else {
-            return true;
-        };
-        !source.has_protocol(peer, protocol)
-            && (target == protocol || !source.has_protocol(peer, target))
+        source.launch_allowed(peer, protocol)
     }
 
     pub async fn sleep_for_next_backoff(&mut self) {

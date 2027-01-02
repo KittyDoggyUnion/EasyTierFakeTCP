@@ -92,6 +92,23 @@ pub(crate) trait PunchSource {
         true
     }
 
+    /// Recheck after queueing, even when a preference disappeared during
+    /// backoff. A connected fallback does not prevent the preferred dial.
+    fn launch_allowed(&self, peer: PeerId, protocol: &'static str) -> bool {
+        if !self.allow_punch(peer, protocol) {
+            return false;
+        }
+        let mode = self.policies().mode(peer);
+        let ready = self.has_protocol(peer, protocol)
+            || mode
+                .target()
+                .is_some_and(|other| other != protocol && self.has_protocol(peer, other));
+        if ready {
+            self.punches().decision(peer, protocol, Reason::Connected);
+        }
+        !ready
+    }
+
     fn already_direct(&self, peer: PeerId, protocol: &'static str, any: bool) -> bool {
         if self.policies().mode(peer).target() == Some(protocol) {
             self.has_protocol(peer, protocol)
@@ -182,6 +199,19 @@ impl PunchBook {
         let mut records = self.0.lock().unwrap();
         let record = entry(&mut records, key);
         let started = Instant::now();
+        // A queued attempt can start just after an inbound admission.
+        // Do not overwrite the identity/trace of a still-live connection.
+        if record.admitted_id.is_some() {
+            return Attempt {
+                book: self.clone(),
+                key,
+                token: Arc::new(Observation {
+                    first: started,
+                    started,
+                    trace: Mutex::new(PunchTrace::default()),
+                }),
+            };
+        }
         let (first, count) = record.series.get_or_insert((started, 0));
         *count = count.saturating_add(1);
         let token = Arc::new(Observation {
@@ -549,5 +579,74 @@ mod tests {
         assert_eq!(rejected.retry_at - rejected.attempt_at, 3600);
         assert!(unknown.outcome.is_empty());
         assert_eq!(unknown.decision, "local_unknown");
+    }
+
+    #[test]
+    fn stale_queued_work_cannot_erase_a_healthy_admission() {
+        let book = PunchBook::default();
+        for protocol in ["udp", "tcp", "faketcp"] {
+            book.admitted(5, protocol, "live");
+            book.attempt(5, protocol, "initiator").unavailable(3600);
+            let r = book
+                .snapshot(&[5])
+                .into_iter()
+                .find(|r| r.protocol == protocol)
+                .unwrap();
+            assert_eq!(r.outcome, "admitted");
+            assert_eq!(r.trace.unwrap().connection_id, "live");
+            assert_eq!(r.retry_at, 0);
+            book.closed(5, protocol, "live");
+            book.attempt(5, protocol, "initiator")
+                .finish(Reason::Failed);
+            assert!(
+                book.snapshot(&[5])
+                    .iter()
+                    .any(|r| r.protocol == protocol && r.outcome == "failed")
+            );
+        }
+    }
+
+    #[test]
+    fn queued_fallback_rechecks_preference_and_connection() {
+        use crate::config::direct::DirectMode::{self, *};
+        #[derive(Clone)]
+        struct Rules(DirectMode);
+        impl PunchPolicy for Rules {
+            fn mode(&self, _: PeerId) -> DirectMode {
+                self.0
+            }
+            fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+                tokio::sync::watch::channel(0).1
+            }
+        }
+        struct Source(PunchBook, Rules, &'static str);
+        impl PunchSource for Source {
+            type Rules = Rules;
+            fn punches(&self) -> &PunchBook {
+                &self.0
+            }
+            fn policies(&self) -> &Rules {
+                &self.1
+            }
+            fn has_protocol(&self, _: PeerId, p: &str) -> bool {
+                p == self.2
+            }
+        }
+        for name in ["udp", "tcp", "faketcp"] {
+            let mut s = Source(PunchBook::default(), Rules(Prefer(name)), "");
+            assert!(s.launch_allowed(1, name));
+            let alt = if name == "udp" { "tcp" } else { "udp" };
+            assert!(s.launch_allowed(1, alt));
+            s.2 = name;
+            assert!(!s.launch_allowed(1, alt));
+            assert!(!s.launch_allowed(1, name));
+            s.2 = alt;
+            assert!(s.launch_allowed(1, name));
+            s.1.0 = Only(name);
+            s.2 = "";
+            assert!(!s.launch_allowed(1, alt));
+            s.1.0 = Auto;
+            assert!(s.launch_allowed(1, alt));
+        }
     }
 }

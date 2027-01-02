@@ -28,6 +28,24 @@ use super::{
     punch_cone_to_cone, should_blacklist_signal_error,
 };
 
+fn finish_signal_error(attempt: Attempt, err: &super::UdpHolePunchSignalError) {
+    use super::UdpHolePunchSignalError;
+    match err {
+        UdpHolePunchSignalError::InvalidServiceKey => {
+            attempt.unavailable(BLACKLIST_TIMEOUT_SEC as i64)
+        }
+        UdpHolePunchSignalError::Timeout => attempt.finish(Reason::RpcTimeout),
+        UdpHolePunchSignalError::RemoteRejected(msg)
+            if msg.lines().next() == Some(super::runtime::SYM_PUNCH_BUSY) =>
+        {
+            attempt.finish(Reason::Retry)
+        }
+        UdpHolePunchSignalError::RemoteRejected(_) | UdpHolePunchSignalError::Transport(_) => {
+            attempt.finish(Reason::RpcError)
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct UdpSymPunchLock {
     inner: Arc<Mutex<()>>,
@@ -257,13 +275,8 @@ where
                 false
             }
             Err(err) => {
-                use super::UdpHolePunchSignalError;
-                match err.downcast_ref::<UdpHolePunchSignalError>() {
-                    Some(UdpHolePunchSignalError::InvalidServiceKey) => {
-                        attempt.unavailable(BLACKLIST_TIMEOUT_SEC as i64)
-                    }
-                    Some(UdpHolePunchSignalError::Timeout) => attempt.finish(Reason::RpcTimeout),
-                    Some(_) => attempt.finish(Reason::RpcError),
+                match err.downcast_ref::<super::UdpHolePunchSignalError>() {
+                    Some(sig) => finish_signal_error(attempt, sig),
                     None => attempt.finish(Reason::Failed),
                 }
                 tracing::info!(?err, "hole punching failed");
@@ -360,19 +373,22 @@ where
                 }
             }
 
-            let attempt =
-                self.peer_source
-                    .punches()
-                    .attempt(task_info.dst_peer_id, "udp", "initiator");
-            let ret = {
+            let (attempt, ret) = {
                 let _lock = self.sym_punch_lock.lock().await;
                 // The queue can outlive a policy update or a successful dial.
                 if self.should_skip_blacklisted(task_info.dst_peer_id)
+                    || !self
+                        .peer_source
+                        .launch_allowed(task_info.dst_peer_id, "udp")
                     || self.runtime.paired_connected(task_info.dst_peer_id)
                 {
                     return Ok(());
                 }
-                attempt
+                let attempt =
+                    self.peer_source
+                        .punches()
+                        .attempt(task_info.dst_peer_id, "udp", "initiator");
+                let ret = attempt
                     .track(
                         "udp_sym_to_cone",
                         round.saturating_add(1),
@@ -384,7 +400,8 @@ where
                             self.transport_sink.as_ref(),
                         ),
                     )
-                    .await
+                    .await;
+                (attempt, ret)
             };
             let ret = match ret {
                 Ok(super::client::SymPunchResult::Admitted) => {
@@ -424,7 +441,10 @@ where
             }
             let outcome = {
                 let _lock = self.sym_punch_lock.lock().await;
-                if self.runtime.paired_route(route.peer).await != Some(route) {
+                if self.runtime.paired_route(route.peer).await != Some(route)
+                    || !self.peer_source.launch_allowed(route.peer, "udp")
+                    || self.runtime.paired_connected(route.peer)
+                {
                     return Ok(());
                 }
                 let attempt = self
@@ -455,6 +475,10 @@ where
                 Ok(super::client::PairedResult::Retry) => {
                     attempt.finish(Reason::Retry);
                 }
+                Ok(super::client::PairedResult::Cancelled) => {
+                    attempt.finish(Reason::Cancelled);
+                    break;
+                }
                 Ok(super::client::PairedResult::Stop) => {
                     attempt.finish(Reason::Failed);
                     break;
@@ -462,7 +486,15 @@ where
                 Err(error) => {
                     // A rejection or transport error is not a port observation.
                     tracing::debug!(peer = route.peer, ?error, "paired UDP unavailable");
-                    attempt.finish(Reason::Failed);
+                    match error {
+                        UdpHolePunchClientError::Signaling(
+                            super::UdpHolePunchSignalError::InvalidServiceKey,
+                        ) => attempt.unavailable(64),
+                        UdpHolePunchClientError::Signaling(err) => {
+                            finish_signal_error(attempt, &err)
+                        }
+                        _ => attempt.finish(Reason::Failed),
+                    }
                     break;
                 }
             }
@@ -572,13 +604,21 @@ where
                 }
             }
 
-            let attempt =
-                self.peer_source
-                    .punches()
-                    .attempt(task_info.dst_peer_id, "udp", "initiator");
-            let ret = {
+            let (attempt, ret) = {
                 let _lock = self.sym_punch_lock.lock().await;
-                attempt
+                if self.should_skip_blacklisted(task_info.dst_peer_id)
+                    || !self
+                        .peer_source
+                        .launch_allowed(task_info.dst_peer_id, "udp")
+                    || self.runtime.paired_connected(task_info.dst_peer_id)
+                {
+                    return Ok(());
+                }
+                let attempt =
+                    self.peer_source
+                        .punches()
+                        .attempt(task_info.dst_peer_id, "udp", "initiator");
+                let ret = attempt
                     .track(
                         "udp_both_regular",
                         0,
@@ -590,7 +630,8 @@ where
                             self.transport_sink.as_ref(),
                         ),
                     )
-                    .await
+                    .await;
+                (attempt, ret)
             };
             let ret = match ret {
                 Ok(super::client::SymPunchResult::Admitted) => {
@@ -842,5 +883,65 @@ mod tests {
         let _first_guard = first.try_lock().unwrap();
         assert!(first_clone.try_lock().is_err());
         assert!(second.try_lock().is_ok());
+    }
+    #[test]
+    fn signal_errors_distinguish_no_service_busy_timeout_rpc_error_and_cancel() {
+        use crate::connectivity::hole_punch::{
+            diagnostics::{PunchBook, Reason},
+            udp::{BLACKLIST_TIMEOUT_SEC, UdpHolePunchSignalError, runtime::SYM_PUNCH_BUSY},
+        };
+        let book = PunchBook::default();
+        let cases = [
+            (
+                1,
+                UdpHolePunchSignalError::InvalidServiceKey,
+                "no_service",
+                true,
+            ),
+            (
+                2,
+                UdpHolePunchSignalError::RemoteRejected(SYM_PUNCH_BUSY.into()),
+                "retry",
+                false,
+            ),
+            (3, UdpHolePunchSignalError::Timeout, "rpc_timeout", false),
+            (
+                4,
+                UdpHolePunchSignalError::RemoteRejected("denied".into()),
+                "rpc_error",
+                false,
+            ),
+            (
+                5,
+                UdpHolePunchSignalError::Transport("broken pipe".into()),
+                "rpc_error",
+                false,
+            ),
+        ];
+        for (peer, err, expected, cooled) in cases {
+            let attempt = book.attempt(peer, "udp", "initiator");
+            super::finish_signal_error(attempt, &err);
+            let row = book.snapshot(&[peer]).remove(0);
+            assert_eq!(row.outcome, expected);
+            if cooled {
+                assert_eq!(row.decision, "retry");
+                assert_eq!(row.retry_at - row.attempt_at, BLACKLIST_TIMEOUT_SEC as i64);
+            } else {
+                assert_eq!(row.retry_at, 0);
+            }
+        }
+        // 已直连状态下，先前的挂起尝试被取消不得覆盖 admitted。
+        let pending = book.attempt(6, "udp", "initiator");
+        book.admitted(6, "udp", "direct-1");
+        drop(pending);
+        let row = book.snapshot(&[6]).remove(0);
+        assert_eq!(row.outcome, "admitted");
+        // 未直连时的真实在途取消仍记为 cancelled。
+        let in_flight = book.attempt(7, "udp", "initiator");
+        drop(in_flight);
+        assert_eq!(book.snapshot(&[7])[0].outcome, "cancelled");
+        // 普通无回包仍记为 failed（与中继兜底区分，不混入 rpc_error）。
+        book.attempt(8, "udp", "initiator").finish(Reason::Failed);
+        assert_eq!(book.snapshot(&[8])[0].outcome, "failed");
     }
 }

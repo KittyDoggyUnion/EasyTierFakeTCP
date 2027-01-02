@@ -37,6 +37,7 @@ use super::{
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PairedResult {
+    Cancelled,
     Admitted,
     Retry,
     Stop,
@@ -1348,6 +1349,10 @@ where
         if !route.initiator {
             return Ok(PairedResult::Stop);
         }
+        let stamp = probe_stamp(self.stun.as_ref());
+        let active = || self.runtime.paired_allowed(peer)
+            && !self.runtime.paired_connected(peer)
+            && stamp.is_none_or(|v| probe_stamp(self.stun.as_ref()) == Some(v));
         let measured = paired::measured_target(
             &self.runtime,
             self.stun.as_ref(),
@@ -1355,12 +1360,15 @@ where
             PORT_PREDICTION_TIMEOUT,
         )
         .await?;
+        if !active() {
+            return Ok(PairedResult::Cancelled);
+        }
         if matches!(measured, paired::Measurement::Stop) {
             tracing::debug!(peer, "paired UDP no stable sequence");
             return Ok(PairedResult::Stop);
         }
-        if self.runtime.paired_route(peer).await != Some(route) {
-            return Ok(PairedResult::Stop);
+        if self.runtime.paired_route(peer).await != Some(route) || !active() {
+            return Ok(PairedResult::Cancelled);
         }
         let paired::Measurement::Target(base, local_port) = measured else {
             return Ok(PairedResult::Retry);
@@ -1374,8 +1382,8 @@ where
         let tid = rand::random();
         array.add_interest_tid(tid);
         defer! { array.remove_interest_tid(tid); }
-        if !self.runtime.paired_allowed(peer) {
-            return Ok(PairedResult::Stop);
+        if !active() {
+            return Ok(PairedResult::Cancelled);
         }
         tracing::debug!(peer, tid, ?base, local_port, "paired UDP request");
         let answer = self
@@ -1392,7 +1400,11 @@ where
                 },
             )
             .await?;
+        if !active() {
+            return Ok(PairedResult::Cancelled);
+        }
         if answer.is_busy {
+            stage("paired_remote_busy");
             return Ok(PairedResult::Retry);
         }
         let Some(remote) = answer.base_mapped_addr else {
@@ -1401,8 +1413,8 @@ where
         let Some(target) = route.response_target(remote, answer.interleaved_port) else {
             return Ok(PairedResult::Stop);
         };
-        if self.runtime.paired_route(peer).await != Some(route) {
-            return Ok(PairedResult::Stop);
+        if self.runtime.paired_route(peer).await != Some(route) || !active() {
+            return Ok(PairedResult::Cancelled);
         }
         tracing::debug!(peer, tid, ?remote, ?target, "paired UDP exchange");
         let packet = new_hole_punch_packet(tid, HOLE_PUNCH_PACKET_BODY_LEN).into_bytes();
@@ -1416,7 +1428,7 @@ where
                 &packet,
                 tid,
                 target,
-                || now.elapsed() < budget && self.runtime.paired_allowed(peer),
+                || now.elapsed() < budget && active(),
                 Priming::KeepAlive,
                 PeerAdmission { peer, sink },
             ),
@@ -1425,9 +1437,10 @@ where
         .unwrap_or(Ok(SymPunchResult::Pending(None)))?;
         let decision = if matches!(result, SymPunchResult::Admitted) {
             PairedResult::Admitted
+        } else if !active() {
+            PairedResult::Cancelled
         } else if matches!(result, SymPunchResult::Pending(None))
             && array.all_receivers_pending()
-            && self.runtime.paired_allowed(peer)
         {
             PairedResult::Retry
         } else {

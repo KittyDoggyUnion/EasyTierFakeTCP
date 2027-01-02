@@ -13,6 +13,60 @@ const DIAL: Duration = Duration::from_secs(3);
 
 type Outcome<T> = anyhow::Result<Option<(usize, T)>>;
 
+fn capture_pending(protocol: TcpPunchTransport, status: u8) -> bool {
+    protocol == TcpPunchTransport::FakeTcp && status == 0
+}
+
+async fn finish_or_replace<T, F: Future<Output = Outcome<T>>>(
+    mut survivor: std::pin::Pin<&mut F>,
+    survivor_progress: &AtomicU8,
+    protocol: TcpPunchTransport,
+    last: &mut bool,
+    start: &impl Fn(usize) -> F,
+) -> Outcome<T> {
+    if !*last {
+        return survivor.await;
+    }
+    tokio::select! {
+        biased;
+        done = &mut survivor => return done,
+        _ = std::future::ready(()) => {}
+    }
+    if capture_pending(protocol, survivor_progress.load(Ordering::Acquire)) {
+        use std::task::Poll;
+        let finished = std::future::poll_fn(|cx| match survivor.as_mut().poll(cx) {
+            Poll::Ready(done) => Poll::Ready(Some(done)),
+            Poll::Pending
+                if !capture_pending(protocol, survivor_progress.load(Ordering::Acquire)) =>
+            {
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        })
+        .await;
+        if let Some(done) = finished {
+            return done;
+        }
+    }
+    if !empty_dial(protocol, survivor_progress.load(Ordering::Acquire)) {
+        return survivor.await;
+    }
+    *last = false;
+    let reserve = start(2);
+    tokio::pin!(reserve);
+    tokio::select! {
+        biased;
+        b = &mut survivor => match b? {
+            Some(hit) => Ok(Some(hit)),
+            None => reserve.await,
+        },
+        c = &mut reserve => match c? {
+            Some(hit) => Ok(Some(hit)),
+            None => survivor.await,
+        }
+    }
+}
+
 async fn compete<T, F: Future<Output = Outcome<T>>>(
     mode: Mode,
     extra: [bool; 2],
@@ -80,39 +134,20 @@ async fn compete<T, F: Future<Output = Outcome<T>>>(
             biased;
             a = &mut first => match a? {
                 Some(hit) => Ok(Some(hit)),
-                None => {
-                    // Slot zero has actually timed out without contact.
-                    // Give slot one its normal priority, then fill only the
-                    // freed slot. No extra dial on cancellation or contact.
-                    let Some((progress, _)) = replace.filter(|_| last) else {
-                        return other.await;
-                    };
-                    tokio::select! {
-                        biased;
-                        done = &mut other => return done,
-                        _ = std::future::ready(()) => {}
+                None => match replace {
+                    Some((other_progress, _)) => {
+                        finish_or_replace(
+                            other.as_mut(), other_progress, protocol, &mut last, &start,
+                        ).await
                     }
-                    if !empty_dial(protocol, progress.load(Ordering::Relaxed)) {
-                        return other.await;
-                    }
-                    last = false;
-                    let reserve = start(2);
-                    tokio::pin!(reserve);
-                    tokio::select! {
-                        biased;
-                        b = &mut other => match b? {
-                            Some(hit) => Ok(Some(hit)),
-                            None => reserve.await,
-                        },
-                        c = &mut reserve => match c? {
-                            Some(hit) => Ok(Some(hit)),
-                            None => other.await,
-                        }
-                    }
-                }
+                    None => other.await,
+                },
             },
             b = &mut other => match b? {
                 Some(hit) => Ok(Some(hit)),
+                None if replace.is_some() => finish_or_replace(
+                    first.as_mut(), progress, protocol, &mut last, &start,
+                ).await,
                 None => first.await,
             },
         }
@@ -173,7 +208,202 @@ fn windows_parallel_bind(
 #[derive(Default)]
 struct Backup {
     started: AtomicBool,
+    ended: AtomicBool,
     progress: Arc<AtomicU8>,
+}
+
+impl Backup {
+    fn is_live(&self) -> bool {
+        self.started.load(Ordering::Acquire) && !self.ended.load(Ordering::Acquire)
+    }
+}
+
+struct BackupGuard<'a>(&'a Backup);
+impl<'a> BackupGuard<'a> {
+    fn start(backup: &'a Backup) -> Self {
+        backup.started.store(true, Ordering::Release);
+        Self(backup)
+    }
+}
+impl Drop for BackupGuard<'_> {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Release);
+    }
+}
+
+// In the opposite role, the measured socket would otherwise leave at
+// 2.4 seconds. Allow it the normal three seconds, never longer. The
+// responder has no initiator RPC stopwatch, so use the gap between its
+// own observations less the existing silent dial and one-second backoff.
+// Uncertain gaps preserve the original handoff.
+fn keep_first(
+    role: Role,
+    reason: trial::Evidence,
+    plan: &schedule::Plan,
+    spacing: Option<Duration>,
+    confirmed: bool,
+) -> bool {
+    if !confirmed
+        || role != Role::Responder
+        || reason != trial::Evidence::RemoteMeasured
+    {
+        return false;
+    }
+    let Some(gap) = spacing else { return false };
+    let elapsed = gap.saturating_sub(DIAL + Duration::from_secs(1));
+    late_window(plan, elapsed)
+}
+
+fn late_window(plan: &schedule::Plan, elapsed: Duration) -> bool {
+    matches!(
+        (plan.pass, plan.order),
+        (1, Some(schedule::Order::Cross)) | (2, Some(schedule::Order::Restore))
+    ) && plan.targets.iter().all(Option::is_some)
+        && elapsed > 2 * CROSS_STAGGER
+        && elapsed <= 3 * CROSS_STAGGER
+}
+
+
+
+// Keep the measured dial, the order of destinations and the two-socket limit.
+// In a long asymmetric exchange, waiting for the measured lane to disappear
+// can leave the remote measured lane gone before our last dial starts.
+// Only the otherwise-silent backup is eligible for handoff. A slow
+// unreported backup can still be lost.
+// Low-delay handoff. The opposite RemoteMeasured socket can
+// hand off at 2.4 s. Do not change that peer or its deadline. An initiator
+// has to deduct the estimated return leg, a responder is already ahead.
+fn short_exchange(
+    role: Role,
+    evidence: trial::Evidence,
+    plan: &schedule::Plan,
+    exchange: Duration,
+    spacing: Option<Duration>,
+    validated: bool,
+) -> Option<Duration> {
+    if !validated
+        || evidence != trial::Evidence::RemoteAdvanced
+        || !matches!(
+            (plan.pass, plan.order),
+            (1, Some(schedule::Order::Cross)) | (2, Some(schedule::Order::Restore))
+        )
+        || plan.targets.iter().any(Option::is_none)
+    {
+        return None;
+    }
+    let (estimate, delay) = if role == Role::Initiator {
+        (exchange, exchange / 2)
+    } else {
+        let gap = spacing?.checked_sub(DIAL + Duration::from_secs(1))?;
+        (gap, Duration::ZERO)
+    };
+    if estimate.is_zero() || estimate > 2 * CROSS_STAGGER {
+        return None;
+    }
+    Some(DIAL - CROSS_STAGGER - delay - Duration::from_millis(150))
+}
+
+
+fn pivot_at(
+    role: Role,
+    evidence: trial::Evidence,
+    plan: &schedule::Plan,
+    elapsed: Duration,
+    confirmed: bool,
+) -> Option<Duration> {
+    if role != Role::Initiator
+        || !confirmed
+        || !matches!(
+            evidence,
+            trial::Evidence::RemoteMeasured | trial::Evidence::RemoteAdvanced
+        )
+        || !late_window(plan, elapsed)
+    {
+        return None;
+    }
+    Some(DIAL - elapsed / 2 - Duration::from_millis(150))
+}
+
+async fn pivot_race<T, F: Future<Output = Outcome<T>>>(
+    protocol: TcpPunchTransport,
+    first_progress: &AtomicU8,
+    backup: &Backup,
+    at: Duration,
+    start: impl Fn(usize) -> F,
+) -> Outcome<T> {
+    let first = start(0);
+    tokio::pin!(first);
+    let opening = tokio::time::Instant::now();
+    tokio::select! {
+        biased;
+        a = &mut first => return a,
+        _ = tokio::time::sleep(STAGGER) => {}
+    }
+    let quiet = |v: &AtomicU8| empty_dial(protocol, v.load(Ordering::Relaxed));
+    if !quiet(first_progress) {
+        // A receive hook may finish while it is polled. Let that very
+        // future drive readiness; do not race a separate watchdog.
+        use std::task::Poll;
+        let completed = std::future::poll_fn(|cx| match first.as_mut().poll(cx) {
+            Poll::Ready(x) => Poll::Ready(Some(x)),
+            Poll::Pending if quiet(first_progress) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await;
+        if let Some(result) = completed {
+            return result;
+        }
+    }
+    {
+        let second = start(1);
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            a = &mut first => return match a? {
+                Some(hit) => Ok(Some(hit)),
+                None => second.await,
+            },
+            b = &mut second => return match b? {
+                Some(hit) => Ok(Some(hit)),
+                None => first.await,
+            },
+            _ = tokio::time::sleep_until(opening + at) => {}
+        }
+        // A slow poll, pending driver registration, rejection or OS contact
+        // must not cause another launch. Poll both before the timer.
+        if !backup.is_live()
+            || !quiet(first_progress)
+            || !quiet(&backup.progress)
+            || opening.elapsed() > at + Duration::from_millis(100)
+        {
+            return tokio::select! {
+                biased;
+                a = &mut first => match a? {
+                    Some(hit) => Ok(Some(hit)),
+                    None => second.await,
+                },
+                b = &mut second => match b? {
+                    Some(hit) => Ok(Some(hit)),
+                    None => first.await,
+                },
+            };
+        }
+    }
+    // Slot one is dropped before opening the last lane. The measured socket
+    // keeps its original full deadline and wins simultaneous readiness.
+    let third = start(2);
+    tokio::pin!(third);
+    tokio::select! {
+        biased;
+        a = &mut first => match a? {
+            Some(hit) => Ok(Some(hit)),
+            None => third.await,
+        },
+        c = &mut third => match c? {
+            Some(hit) => Ok(Some(hit)),
+            None => first.await,
+        },
+    }
 }
 
 fn may_handoff(order: Option<schedule::Order>, why: trial::Evidence) -> bool {
@@ -189,6 +419,7 @@ async fn wait_for_dial<F: Future>(
     status: &AtomicU8,
     reserve: Option<&Backup>,
 ) -> (Option<F::Output>, bool) {
+    let deadline = tokio::time::Instant::now() + DIAL;
     let full = crate::foundation::time::timeout(DIAL, pending);
     tokio::pin!(full);
     if let Some(other) = reserve {
@@ -196,9 +427,10 @@ async fn wait_for_dial<F: Future>(
             biased;
             outcome = &mut full => return (outcome.ok(), false),
             _ = tokio::time::sleep(DIAL - CROSS_STAGGER) => {
-                if other.started.load(Ordering::Acquire)
-                    && empty_dial(protocol, status.load(Ordering::Relaxed))
-                    && empty_dial(protocol, other.progress.load(Ordering::Relaxed))
+                if tokio::time::Instant::now() < deadline
+                    && other.is_live()
+                    && empty_dial(protocol, status.load(Ordering::Acquire))
+                    && empty_dial(protocol, other.progress.load(Ordering::Acquire))
                 {
                     return (None, true);
                 }
@@ -234,7 +466,9 @@ async fn one<H: TcpHolePunchHost>(
             && info.public_ip.contains(&sample.local.ip().to_string())
             && is_symmetric_tcp_nat(info.tcp_nat_type())
             && (target == sample.remote
-                || (r.classification.is_some() && r.classification == stun.tcp_trial_history())),
+                || (r.session.peers.revision() == Some(r.revision)
+                    && r.classification.is_some()
+                    && r.classification == stun.tcp_trial_history())),
         "prediction expired before launching a lane"
     );
     let mut scope = Scope {
@@ -273,11 +507,10 @@ async fn one<H: TcpHolePunchHost>(
     );
     let pending = host.connect_tcp(options);
     let state = ACTIVE.with(|(expected, _, copy)| (*expected, progress.clone(), copy.clone()));
-    if slot == 1
-        && let Some(b) = reserve
-    {
-        b.started.store(true, Ordering::Release);
-    }
+    let _backup_guard = (slot == 1)
+        .then_some(())
+        .and_then(|_| reserve.map(BackupGuard::start));
+
     let (result, yielded) = wait_for_dial(
         ACTIVE.scope(state, pending),
         protocol,
@@ -349,34 +582,62 @@ async fn conduct<H: TcpHolePunchHost>(
     tracing::debug!(round = r.number, order = ?plan.order, remembered = r.miss.is_some(), pass = plan.pass, "sequence_retry");
     tracing::debug!(round = r.number, held = ?r.held, staggered, measured_first = aims[0] == Some(sample.remote), "bc_pair");
     let backup = Backup::default();
-    let earlier = may_handoff(plan.order, decision.reason) && last.is_some() && plan.pass > 0;
+    let validated = r.number == 2 && r.mode == Mode::Hybrid && r.held == Some(true);
+    let spacing = r.previous.zip(r.current)
+        .map(|((_, previous), (_, now))| now.saturating_duration_since(previous));
+    let protected = keep_first(r.role, decision.reason, &plan, spacing, validated);
+    let earlier = !protected
+        && may_handoff(plan.order, decision.reason)
+        && last.is_some()
+        && plan.pass > 0;
     let protocol = r.session.protocol;
     let first = Arc::new(AtomicU8::new(0));
-    let winner = compete(
-        r.mode,
-        [second.is_some(), last.is_some()],
-        &first,
-        plan.order.map(|order| (backup.progress.as_ref(), order)),
-        protocol,
-        |slot| {
-            let state = match slot {
-                0 => first.clone(),
-                1 => backup.progress.clone(),
-                _ => Arc::new(AtomicU8::new(0)),
-            };
-            one(
-                r,
-                host,
-                context,
-                stun,
-                slot,
-                aims[slot].expect("only planned lanes"),
-                state,
-                earlier.then_some(&backup),
-            )
-        },
-    )
-    .await?;
+    let short = short_exchange(
+        r.role,
+        decision.reason,
+        &plan,
+        r.coordination,
+        spacing,
+        validated,
+    );
+    let pivot = pivot_at(
+        r.role,
+        decision.reason,
+        &plan,
+        r.coordination,
+        validated,
+    ).or(short);
+    let open = |slot| {
+        let state = match slot {
+            0 => first.clone(),
+            1 => backup.progress.clone(),
+            _ => Arc::new(AtomicU8::new(0)),
+        };
+        one(
+            r,
+            host,
+            context,
+            stun,
+            slot,
+            aims[slot].expect("only planned lanes"),
+            state,
+            ((earlier && pivot.is_none()) || (pivot.is_some() && slot == 1))
+                .then_some(&backup),
+        )
+    };
+    let winner = if let Some(at) = pivot {
+        pivot_race(protocol, &first, &backup, at, open).await?
+    } else {
+        compete(
+            r.mode,
+            [second.is_some(), last.is_some()],
+            &first,
+            plan.order.map(|order| (backup.progress.as_ref(), order)),
+            protocol,
+            open,
+        )
+        .await?
+    };
     let Some((slot, socket)) = winner else {
         r.elapsed.store(true, Ordering::Relaxed);
         anyhow::bail!("all planned targets silent");
@@ -932,6 +1193,187 @@ mod tests {
     }
 
     #[test]
+    fn short_window_is_separate_from_the_late_phase_and_needs_live_evidence() {
+        let a = Some(SocketAddr::from(([198, 18, 1, 2], 36001)));
+        let p = schedule::Plan {
+            order: Some(schedule::Order::Cross),
+            pass: 1,
+            targets: [a; 3],
+        };
+        let more = trial::Evidence::RemoteAdvanced;
+        let measured = trial::Evidence::RemoteMeasured;
+        let ms = Duration::from_millis;
+        let call = |role, reason, elapsed, gap, ok| {
+            short_exchange(role, reason, &p, ms(elapsed), gap, ok)
+        };
+        for t in [20, 200, 500, 800, 1200] {
+            assert_eq!(call(Role::Initiator, more, t, None, true), Some(ms(2250-t/2)));
+            assert_eq!(call(Role::Responder, more, 0, Some(ms(t+4000)), true), Some(ms(2250)));
+            assert_eq!(call(Role::Responder, measured, 0, Some(ms(t+4000)), true), None);
+            assert_eq!(call(Role::Initiator, more, t, None, false), None);
+            assert_eq!(call(Role::Initiator, measured, t, None, true), None);
+        }
+        for t in [0, 1201, 1500, 1800, 9000] {
+            assert_eq!(call(Role::Initiator, more, t, None, true), None);
+            assert_eq!(call(Role::Responder, more, 0, Some(ms(t+4000)), true), None);
+        }
+        assert_eq!(call(Role::Responder, more, 0, None, true), None);
+        assert_eq!(call(Role::Responder, more, 0, Some(ms(3790)), true), None);
+    }
+
+
+    #[test]
+    fn opposite_roles_protect_the_measured_socket_only_after_a_validated_exchange() {
+        let a = Some(SocketAddr::from(([198, 18, 1, 2], 36001)));
+        let mut plan = schedule::Plan {
+            order: Some(schedule::Order::Cross),
+            pass: 1,
+            targets: [a; 3],
+        };
+        let d = trial::Evidence::RemoteMeasured;
+        let adv = trial::Evidence::RemoteAdvanced;
+        let slow = Duration::from_millis(1500);
+        let spacing = Some(Duration::from_millis(5500));
+        assert!(keep_first(Role::Responder, d, &plan, spacing, true));
+        assert!(!keep_first(Role::Initiator, d, &plan, spacing, true));
+        assert!(!keep_first(Role::Responder, adv, &plan, spacing, true));
+        assert!(!keep_first(Role::Responder, d, &plan, None, true));
+        assert!(!keep_first(Role::Responder, d, &plan, spacing, false));
+        for ms in [0, 3900, 4020, 4200, 4500, 4800, 5200, 5801, 8300] {
+            let gap = Some(Duration::from_millis(ms));
+            assert!(!keep_first(Role::Responder, d, &plan, gap, true));
+        }
+        assert_eq!(
+            pivot_at(Role::Initiator, adv, &plan, slow, true),
+            Some(Duration::from_millis(2100))
+        );
+        assert_eq!(pivot_at(Role::Responder, adv, &plan, slow, true), None);
+        plan.pass = 0;
+        assert!(!keep_first(Role::Responder, d, &plan, spacing, true));
+        plan.pass = 2;
+        plan.order = Some(schedule::Order::Restore);
+        assert!(keep_first(Role::Responder, d, &plan, spacing, true));
+        plan.targets[1] = None;
+        assert!(!keep_first(Role::Responder, d, &plan, spacing, true));
+        assert_eq!(pivot_at(Role::Initiator, adv, &plan, slow, true), None);
+    }
+
+
+    #[test]
+    fn only_a_revalidated_high_delay_retry_can_handoff_the_reserve() {
+        let a = Some(SocketAddr::from(([198, 18, 1, 2], 36001)));
+        let mut p = schedule::Plan {
+            order: Some(schedule::Order::Cross),
+            pass: 1,
+            targets: [a; 3],
+        };
+        let gate = |plan: &schedule::Plan, ms, role, b| {
+            pivot_at(
+                role,
+                trial::Evidence::RemoteMeasured,
+                plan,
+                Duration::from_millis(ms),
+                b,
+            )
+        };
+        for ms in [0, 20, 200, 500, 800, 1200, 1801, 3500] {
+            assert_eq!(gate(&p, ms, Role::Initiator, true), None);
+        }
+        assert_eq!(
+            gate(&p, 1500, Role::Initiator, true),
+            Some(Duration::from_millis(2100))
+        );
+        assert_eq!(gate(&p, 1500, Role::Responder, true), None);
+        assert_eq!(gate(&p, 1500, Role::Initiator, false), None);
+        p.pass = 2;
+        p.order = Some(schedule::Order::Restore);
+        assert!(gate(&p, 1500, Role::Initiator, true).is_some());
+        p.targets[2] = None;
+        assert_eq!(gate(&p, 1500, Role::Initiator, true), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pivot_checks_both_slots_and_documents_an_unsignalled_late_backup() {
+        for protocol in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            for case in 0..8 {
+                let active = AtomicUsize::new(0);
+                let starts = AtomicUsize::new(0);
+                let first = AtomicU8::new(if protocol == TcpPunchTransport::Tcp {
+                    0
+                } else {
+                    1
+                });
+                let b = Backup::default();
+                let start = |slot| {
+                    let first = &first;
+                    let b = &b;
+                    let active = &active;
+                    let starts = &starts;
+                    async move {
+                        let _guard = Active(active);
+                        assert!(active.fetch_add(1, Ordering::SeqCst) < 2);
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        if slot == 1 {
+                            b.started.store(case != 5, Ordering::Release);
+                            b.progress
+                                .store(first.load(Ordering::Relaxed), Ordering::Relaxed);
+                            if case == 6 && protocol == TcpPunchTransport::FakeTcp {
+                                b.progress.store(0, Ordering::Relaxed);
+                            }
+                            if case == 1 {
+                                b.progress.store(2, Ordering::Relaxed);
+                            }
+                            if case == 2 {
+                                first.store(2, Ordering::Relaxed);
+                            }
+                            if case == 3 {
+                                anyhow::bail!("bind failed");
+                            }
+                        }
+                        if slot == 2 && case == 0 {
+                            sleep(Duration::from_millis(40)).await;
+                            return Ok(Some((slot, slot)));
+                        }
+                        if slot == 1 && matches!(case, 1 | 5 | 6 | 7) {
+                            sleep(Duration::from_millis(2250)).await;
+                            return Ok(Some((slot, slot)));
+                        }
+                        if slot == 0 && matches!(case, 2 | 4) {
+                            sleep(Duration::from_millis(2300)).await;
+                            return Ok(Some((slot, slot)));
+                        }
+                        sleep(DIAL).await;
+                        Ok(None)
+                    }
+                };
+                let r = pivot_race(protocol, &first, &b, Duration::from_millis(2100), start).await;
+                assert_eq!(active.load(Ordering::SeqCst), 0);
+                if case == 3 {
+                    assert!(r.is_err());
+                    assert_eq!(starts.load(Ordering::SeqCst), 2);
+                    continue;
+                }
+                let expected = match case {
+                    0 => Some(2),
+                    1 | 5 => Some(1),
+                    2 | 4 => Some(0),
+                    6 if protocol == TcpPunchTransport::FakeTcp => Some(1),
+                    _ => None, // A late, completely unreported reserve is a known loss.
+                };
+                assert_eq!(r.unwrap().map(|v| v.0), expected);
+                let count = if matches!(case, 1 | 2 | 5)
+                    || (case == 6 && protocol == TcpPunchTransport::FakeTcp)
+                {
+                    2
+                } else {
+                    3
+                };
+                assert_eq!(starts.load(Ordering::SeqCst), count);
+            }
+        }
+    }
+
+    #[test]
     fn cross_handoff_is_limited_to_the_two_step_side() {
         use schedule::Order::*;
         for value in [
@@ -1087,6 +1529,221 @@ mod tests {
             for (i, t) in [0, 600, 2400].into_iter().enumerate() {
                 assert_eq!(marks[i].0, i);
                 assert!((t..t + 4).contains(&marks[i].1));
+            }
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ended_backup_never_preempts_late_success_on_first_lane() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let armed = u8::from(proto == TcpPunchTransport::FakeTcp);
+            let first = AtomicU8::new(armed);
+            let second = Backup::default();
+            second.progress.store(armed, Ordering::Relaxed);
+            {
+                let _g = BackupGuard::start(&second);
+                assert!(second.is_live());
+            }
+            assert!(!second.is_live());
+            let start = TestInstant::now();
+            let res = wait_for_dial(
+                async {
+                    sleep(Duration::from_millis(2700)).await;
+                    42
+                },
+                proto,
+                &first,
+                Some(&second),
+            )
+            .await;
+            assert_eq!(res, (Some(42), false));
+            assert!((2700..2704).contains(&start.elapsed().as_millis()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_timer_wakeup_prefers_ready_result_and_respects_deadline() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let armed = u8::from(proto == TcpPunchTransport::FakeTcp);
+            let first = AtomicU8::new(armed);
+            let second = Backup::default();
+            let _g = BackupGuard::start(&second);
+            second.progress.store(armed, Ordering::Relaxed);
+            // 模拟定时器在 2400ms 临界后迟醒，但 pending 已在 2400ms 就绪
+            let fut = wait_for_dial(
+                async {
+                    sleep(DIAL - CROSS_STAGGER).await;
+                    99
+                },
+                proto,
+                &first,
+                Some(&second),
+            );
+            tokio::pin!(fut);
+            // Pinning does not arm a timer. Poll once before moving the clock.
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("unexpected immediate completion"),
+                _ = std::future::ready(()) => {}
+            }
+            tokio::time::advance(Duration::from_millis(2500)).await;
+            assert_eq!(fut.await, (Some(99), false));
+            // 模拟定时器直接迟醒越过 DIAL(3000ms)：不得误报 yielded=true
+            let stalled = wait_for_dial(std::future::pending::<u8>(), proto, &first, Some(&second));
+            tokio::pin!(stalled);
+            // Pinning does not arm a timer. Poll once before moving the clock.
+            tokio::select! {
+                biased;
+                _ = &mut stalled => panic!("unexpected immediate completion"),
+                _ = std::future::ready(()) => {}
+            }
+            tokio::time::advance(DIAL + Duration::from_millis(10)).await;
+            assert_eq!(stalled.await, (None, false));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_backup_capture_replaces_freed_slot_without_preempting_contact() {
+        for (contact, winner, starts) in [(false, 2, 3), (true, 1, 2)] {
+            let (first, second) = (AtomicU8::new(1), AtomicU8::new(0));
+            let (active, peak, count) = (
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            );
+
+            let clock = TestInstant::now();
+            let res = compete(
+                Mode::Hybrid,
+                [true, true],
+                &first,
+                Some((&second, schedule::Order::Cross)),
+                TcpPunchTransport::FakeTcp,
+                |slot| {
+                    let (second, active, peak, count) = (&second, &active, &peak, &count);
+                    async move {
+                        let _g = Active(active);
+                        let live = active.fetch_add(1, Ordering::Relaxed) + 1;
+                        peak.fetch_max(live, Ordering::Relaxed);
+                        count.fetch_add(1, Ordering::Relaxed);
+                        match slot {
+                            0 => {
+                                sleep(DIAL).await;
+                                Ok(None)
+                            }
+                            1 => {
+                                sleep(Duration::from_millis(2500)).await;
+                                second.store(if contact { 2 } else { 1 }, Ordering::Release);
+                                sleep(Duration::from_millis(if contact { 100 } else { 500 })).await;
+                                Ok(contact.then_some((1, 1)))
+                            }
+                            2 => {
+                                assert!(!contact && live == 2);
+                                assert!((3100..3104).contains(&clock.elapsed().as_millis()));
+                                sleep(Duration::from_millis(50)).await;
+                                Ok(Some((2, 2)))
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(res, Some((winner, winner)));
+            assert_eq!(
+                (
+                    count.load(Ordering::Relaxed),
+                    active.load(Ordering::Relaxed)
+                ),
+                (starts, 0)
+            );
+            assert!(
+                peak.load(Ordering::Relaxed) <= 2 && clock.elapsed() < Duration::from_millis(3300)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_silent_backup_fills_slot_protects_first_and_keeps_legacy_unchanged() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let armed = u8::from(proto == TcpPunchTransport::FakeTcp);
+            for (negotiated, first_late) in [(true, true), (true, false), (false, true)] {
+                let first = AtomicU8::new(armed);
+                let backup = Backup::default();
+                backup.progress.store(armed, Ordering::Relaxed);
+                let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let starts = Mutex::new(Vec::new());
+                let clock = TestInstant::now();
+                let res = compete(
+                    Mode::Hybrid,
+                    [true, true],
+                    &first,
+                    negotiated.then_some((&backup.progress, schedule::Order::Cross)),
+                    proto,
+                    |slot| {
+                        let (first, backup, active, peak, starts) =
+                            (&first, &backup, &active, &peak, &starts);
+                        async move {
+                            let _g = Active(active);
+                            peak.fetch_max(
+                                active.fetch_add(1, Ordering::Relaxed) + 1,
+                                Ordering::Relaxed,
+                            );
+                            starts
+                                .lock()
+                                .unwrap()
+                                .push((slot, clock.elapsed().as_millis()));
+                            match slot {
+                                0 => {
+                                    let (out, early) = wait_for_dial(
+                                        async {
+                                            if first_late {
+                                                sleep(Duration::from_millis(2700)).await;
+                                                Ok(Some((0, 0)))
+                                            } else {
+                                                std::future::pending().await
+                                            }
+                                        },
+                                        proto,
+                                        first,
+                                        negotiated.then_some(backup),
+                                    )
+                                    .await;
+                                    assert!(!early);
+                                    out.unwrap_or(Ok(None))
+                                }
+
+                                1 => {
+                                    let _b = BackupGuard::start(backup);
+                                    sleep(Duration::from_millis(600)).await;
+                                    Ok(None)
+                                }
+                                2 => {
+                                    if first_late {
+                                        sleep(DIAL).await;
+                                        Ok(None)
+                                    } else {
+                                        sleep(Duration::from_millis(100)).await;
+                                        Ok(Some((2, 2)))
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                assert!(peak.load(Ordering::Relaxed) <= 2 && active.load(Ordering::Relaxed) == 0);
+                let marks = starts.into_inner().unwrap();
+                if negotiated {
+                    assert_eq!(marks.len(), 3);
+                    assert!((1200..1204).contains(&marks[2].1));
+                    let w = if first_late { 0 } else { 2 };
+                    assert_eq!(res, Some((w, w)));
+                } else {
+                    assert_eq!((marks.len(), res), (2, Some((0, 0))));
+                }
             }
         }
     }

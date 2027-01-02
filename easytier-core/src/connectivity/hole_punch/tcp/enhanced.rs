@@ -72,6 +72,8 @@ type History = (i64, [SocketAddr; 3]);
 
 #[derive(Clone, Copy)]
 struct Saved {
+    role: Role,
+    revision: u64,
     sample: Sample,
     at: Instant,
     agreed: Option<schedule::Steps>,
@@ -237,8 +239,12 @@ impl Session {
         let history = stun.tcp_trial_history();
         let revision = self.peers.revision().context("TCP peer source stopped")?;
         let (saved, memory) = self.rounds.claim(peer, self.protocol, number)?;
+        // A retry still owns its original slot, not the right to apply
+        // earlier predictions under a different policy or direction.
         let classification = match saved {
-            Some(p) => history.filter(|h| Some(*h) == p.history),
+            Some(p) => history.filter(|h| {
+                p.role == role && p.revision == revision && Some(*h) == p.history
+            }),
             None => history,
         };
         let miss = memory
@@ -248,6 +254,7 @@ impl Session {
             .map(|m| m.miss);
         Ok(Round {
             reserved: Instant::now(),
+            coordination: Duration::ZERO,
             session: self.clone(),
             mode: Mode::Hybrid,
             peer,
@@ -273,6 +280,7 @@ impl Session {
 }
 
 pub(super) struct Round {
+    pub(super) coordination: Duration,
     reserved:Instant, session:Arc<Session>, mode:Mode, peer:PeerId, role:Role,
     pub(super) number:u32,
     previous:Option<(Sample,Instant)>,classification:Option<History>,agreed:Option<schedule::Steps>,
@@ -355,6 +363,11 @@ impl Round {
                 && self.session.peers.enabled(self.peer, self.session.protocol),
             "stale or disabled TCP mapping"
         );
+        // Recheck before sending a step and on receipt of the answer.
+        // A stale answer must not retroactively validate a new order.
+        if self.session.peers.revision() != Some(self.revision) {
+            return Ok(Step::default());
+        }
         let Some((stamp, history)) = self
             .classification
             .filter(|h| stun.tcp_trial_history() == Some(*h))
@@ -473,6 +486,8 @@ impl Round {
     fn complete(mut self, success: bool, stun: &dyn StunInfoProvider) {
         let retry = if !success && self.number == 1 && self.empty_timeout() {
             self.current.map(|(sample, at)| Saved {
+                role: self.role,
+                revision: self.revision,
                 sample,
                 at,
                 agreed: self.exchange.and_then(|(_, d)| d.agreed),
@@ -894,6 +909,51 @@ mod sequence_tests {
         a.finish_miss(l, true);
         b.finish_miss(r, true);
         (a, b)
+    }
+
+    // A policy may disappear and return before the second exchange.
+    // The numeric step still fits, but belongs to the wrong campaign.
+    #[tokio::test]
+    async fn kdu_retry_requires_same_generation_and_roles() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            for variant in 0..5 {
+                let mut a = Side::new(1, proto);
+                let mut b = Side::new(2, proto);
+                let (l, r) = exchange(&a, &b, 1, 3, 3).await;
+                a.finish_first(l);
+                b.finish_first(r);
+                match variant {
+                    0 => { a.revision.fetch_add(1, Ordering::Relaxed); }
+                    1 => { b.revision.fetch_add(2, Ordering::Relaxed); }
+                    2 => std::mem::swap(&mut a.role, &mut b.role),
+                    3 => a.probes.stamp += 1,
+                    _ => {}
+                }
+                let (l, r) = exchange(&a, &b, 2, 4, 5).await;
+                for round in [&l, &r] {
+                    let p = round.plan().unwrap();
+                    assert_eq!(p.targets.iter().flatten().count(), if variant == 4 {3} else {1},
+                        "variant {variant}, protocol {proto:?}");
+                    assert_eq!(p.targets[0], Some(round.current.unwrap().0.remote));
+                    assert_eq!(p.order.is_some(), variant == 4);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kdu_stale_offer_cannot_promote_a_replayed_second_target() {
+        for proto in [TcpPunchTransport::Tcp, TcpPunchTransport::FakeTcp] {
+            let a = Side::new(1, proto);
+            let mut l = a.start(1).await;
+            let addr = a.probes.addr(3);
+            let step = l.offer(53003, addr, &a.probes).unwrap();
+            assert!(step.value.is_some());
+            a.revision.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(l.offer(53003, addr, &a.probes).unwrap(), Step::default());
+            assert!(l.exchange(53003, addr, SocketAddr::from(([198,18,2,2], 45008)),
+                Some(step), Step::default(), &a.probes).is_err());
+        }
     }
 
     #[tokio::test]
