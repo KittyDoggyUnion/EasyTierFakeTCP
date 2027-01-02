@@ -695,7 +695,7 @@ where
             candidates,
             |peer_id| data.blacklist.contains(peer_id),
             book,
-            super::mapped_ipv4(&stun_info),
+            super::paired_egress(&stun_info, data.stun.as_ref()),
         );
         for task in &peers_to_connect {
             tracing::info!(

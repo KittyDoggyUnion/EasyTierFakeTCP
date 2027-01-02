@@ -451,7 +451,7 @@ where
         super::paired::Route::from_candidate(
             src.local_peer_id(),
             local.udp_nat_type().into(),
-            super::mapped_ipv4(&local),
+            super::paired_egress(&local, self.stun.as_ref()),
             src.p2p_policy_flags(),
             &candidate,
         )

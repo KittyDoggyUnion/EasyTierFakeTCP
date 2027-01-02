@@ -68,6 +68,12 @@ pub trait StunInfoProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Optional proof for disambiguating a mixed UDP/TCP address list.
+    /// Providers without the full, unfiltered observation set opt out.
+    fn unique_udp_egress(&self, _stamp: i64) -> Option<Ipv4Addr> {
+        None
+    }
+
     /// Responding UDP STUN destinations, with priority for distinct IPv4 egresses.
     fn udp_prediction_servers(&self) -> Vec<SocketAddr> {
         Vec::new()
@@ -575,6 +581,43 @@ where
         )
     }
 
+    fn unique_udp_egress(&self, stamp: i64) -> Option<Ipv4Addr> {
+        use crate::proto::common::nat_probe::State;
+        let sample = self.udp_nat_test_result.read().ok()?;
+        let status = &sample.status;
+        if stamp <= 0
+            || status.state() != State::Success
+            || status.observed_at != stamp
+            || status.last_success_at != stamp
+            || !(0..=90).contains(&unix_timestamp().saturating_sub(stamp))
+        {
+            return None;
+        }
+        // Do not derive uniqueness from the filtered, capped prediction list.
+        // A contradictory or unauthenticated observation prevents narrowing.
+        let mut only = None;
+        for r in &sample.result.as_ref()?.stun_resps {
+            let SocketAddr::V4(addr) = r.mapped_socket_addr? else {
+                return None;
+            };
+            let ip = *addr.ip();
+            if r.recv_from_addr != r.stun_server_addr
+                || addr.port() < 1024
+                || ip.is_private()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_link_local()
+                || only.is_some_and(|old| old != ip)
+            {
+                return None;
+            }
+            only = Some(ip);
+        }
+        only
+    }
+
     fn udp_prediction_egresses(&self, observed_at: i64) -> Vec<Ipv4Addr> {
         use crate::proto::common::nat_probe::State;
         let guard = self.udp_nat_test_result.read().unwrap();
@@ -1042,6 +1085,114 @@ mod tests {
 
         assert_eq!(collector.udp_socket_context, udp_context);
         assert_eq!(collector.tcp_socket_context, tcp_context);
+    }
+
+    #[tokio::test]
+    async fn gl_protocol_split_g4() {
+        use crate::connectivity::hole_punch::udp::mapped_ipv4;
+        let collector = StunInfoCollector::new(
+            Arc::new(MockRuntime::default()),
+            Arc::new(MockDns),
+            SocketContext::default(),
+            vec!["192.0.2.1:3478".into(), "192.0.2.2:3478".into()],
+            vec!["192.0.2.3:3478".into()],
+            Vec::new(),
+        );
+        let snap = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let s = collector.get_stun_info();
+                if s.udp_probe.unwrap().observed_at > 0 && s.tcp_probe.unwrap().observed_at > 0 {
+                    break s;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let a = Ipv4Addr::new(198, 51, 100, 10);
+        let b = Ipv4Addr::new(198, 51, 100, 20);
+        let at = snap.udp_probe.unwrap().observed_at;
+        let update = |ip| {
+            // The host's TCP transport is mocked. Put a different observed
+            // mapping into the real TCP result slot; leave UDP untouched.
+            let mut tcp = collector.udp_nat_test_result.read().unwrap().clone();
+            for row in &mut tcp.result.as_mut().unwrap().stun_resps {
+                row.mapped_socket_addr = Some(SocketAddr::from((ip, 41002)));
+            }
+            *collector.tcp_nat_test_result.write().unwrap() = tcp;
+        };
+        update(a);
+        let together = collector.get_stun_info();
+        assert_eq!(mapped_ipv4(&together), Some(a));
+        update(b);
+        let split = collector.get_stun_info();
+        assert_eq!(mapped_ipv4(&split), None);
+        assert_eq!(collector.udp_prediction_egresses(at), vec![a]);
+        assert!(
+            split.public_ip.contains(&a.to_string()) && split.public_ip.contains(&b.to_string())
+        );
+        println!(
+            "G4 mixed UDP=A TCP=B paired(old)={:?}, UDP-only=A, same-source accepted=true",
+            mapped_ipv4(&split)
+        );
+        use crate::connectivity::hole_punch::udp::paired_egress;
+        assert_eq!(paired_egress(&split, &collector), Some(a));
+        assert_eq!(paired_egress(&together, &collector), Some(a));
+        let mut stale = split.clone();
+        stale.udp_probe.as_mut().unwrap().observed_at -= 1;
+        assert_eq!(paired_egress(&stale, &collector), None);
+        stale.udp_probe = None;
+        assert_eq!(paired_egress(&stale, &collector), None);
+        stale = split.clone();
+        stale.public_ip = vec!["198.51.100.25".into(), "198.51.100.26".into()];
+        assert_eq!(paired_egress(&stale, &collector), None);
+        let original = collector.udp_nat_test_result.read().unwrap().clone();
+        for mode in 0..8 {
+            let mut sim = original.clone();
+            let responses = &mut sim.result.as_mut().unwrap().stun_resps;
+            match mode {
+                0 => responses[0].recv_from_addr = ([198, 51, 100, 33], 3500).into(),
+                1 => responses[0].mapped_socket_addr = None,
+                2 => responses[0].mapped_socket_addr = Some(SocketAddr::from((a, 53))),
+                3 => sim.status.last_success_at -= 1,
+                4 => sim.status.state = crate::proto::common::nat_probe::State::Failed as i32,
+                5 => {
+                    // Put the conflicting result well beyond the ordinary cap.
+                    for _ in 0..9 {
+                        responses.push(responses[0].clone());
+                    }
+                    responses.last_mut().unwrap().mapped_socket_addr = Some((b, 42123).into());
+                }
+                6 => responses.clear(),
+                _ => responses[0].mapped_socket_addr = Some("[2001:db8::1]:42000".parse().unwrap()),
+            }
+            *collector.udp_nat_test_result.write().unwrap() = sim;
+            assert_eq!(paired_egress(&split, &collector), None, "{mode}");
+        }
+        let mut expired = original.clone();
+        expired.status.observed_at = at - 91;
+        expired.status.last_success_at = at - 91;
+        *collector.udp_nat_test_result.write().unwrap() = expired;
+        assert_eq!(collector.unique_udp_egress(at - 91), None);
+        *collector.udp_nat_test_result.write().unwrap() = original;
+        assert_eq!(paired_egress(&split, &collector), Some(a));
+        println!("H1 scoped mixed address admitted, invalid/expired/ambiguous evidence rejected");
+
+        {
+            let mut udp = collector.udp_nat_test_result.write().unwrap();
+            let result = udp.result.as_mut().unwrap();
+            let mut row = result.stun_resps[0].clone();
+            row.mapped_socket_addr = Some(SocketAddr::from((b, 40138)));
+            result.stun_resps.push(row);
+        }
+        let dual = collector.get_stun_info();
+        assert_eq!(mapped_ipv4(&dual), None);
+        assert_eq!(collector.udp_prediction_egresses(at).len(), 2);
+        assert_eq!(
+            crate::connectivity::hole_punch::udp::paired_egress(&dual, &collector),
+            None
+        );
+        println!("G4 dual UDP=A+B original gate declined");
     }
 
     #[tokio::test]

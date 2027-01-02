@@ -46,6 +46,36 @@ pub(crate) fn mapped_ipv4(info: &StunInfo) -> Option<Ipv4Addr> {
     (usable(ip) && ips.all(|v| v == ip)).then_some(ip)
 }
 
+/// Preserve the old unambiguous case. Resolve a mixed transport summary
+/// only when the UDP collector can independently prove a single egress.
+pub(crate) fn paired_egress(
+    info: &StunInfo,
+    stun: &(impl StunInfoProvider + ?Sized),
+) -> Option<Ipv4Addr> {
+    if let Some(ip) = mapped_ipv4(info) {
+        return Some(ip);
+    }
+    let probe = info.udp_probe.as_ref()?;
+    if probe.state() != crate::proto::common::nat_probe::State::Success
+        || probe.observed_at <= 0
+        || probe.observed_at != probe.last_success_at
+    {
+        return None;
+    }
+    let ip = stun.unique_udp_egress(probe.observed_at)?;
+    let mut found = false;
+    let mut different = false;
+    for addr in info
+        .public_ip
+        .iter()
+        .filter_map(|s| s.parse::<Ipv4Addr>().ok())
+    {
+        found |= addr == ip;
+        different |= addr != ip;
+    }
+    (found && different && usable(ip)).then_some(ip)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     // The direction belongs to the one known regular side, whichever role we have.
